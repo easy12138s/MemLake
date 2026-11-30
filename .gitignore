@@ -62,3 +62,9 @@ scripts/*
 
 # opencode 本地计划/会话产物：不入库（防 git add . 误提交）
 .opencode/
+
+# 本地整改报告/计划（会话产物，不入库）
+CODEBASE_AUDIT.md
+REFACTORING_PLAN.md
+REFACTORING_TASKS.md
+FINAL_QUALITY_REPORT.md
