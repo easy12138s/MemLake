@@ -105,6 +105,50 @@ async def test_manage_project_profile_explicit_id_returns_same(admin_app):
         assert uuid.UUID(data["project_id"]) == pid
 
 
+async def test_manage_project_profile_update_clears_stale_vectors(admin_app, db_session):
+    """画像更新后、异步补向量完成前，旧语义向量不得继续参与检索。"""
+    from sqlalchemy import select
+
+    from mem_lake.knowledge.models import KnowledgeNode, NodeEmbedding
+
+    project_id = uuid.uuid4()
+    async with Client(admin_app) as client:
+        await _create_profile(client, str(project_id), "StaleVec")
+        node_id = (
+            await db_session.execute(
+                select(KnowledgeNode.id).where(
+                    KnowledgeNode.project_id == project_id,
+                    KnowledgeNode.type == "ProjectProfile",
+                )
+            )
+        ).scalar_one()
+        db_session.add(
+            NodeEmbedding(
+                node_id=node_id,
+                facet="content",
+                content_vector=[0.1] * 1024,
+            )
+        )
+        await db_session.commit()
+
+        result = await client.call_tool(
+            "manage_project_profile",
+            {
+                "action": "update",
+                "node_id": str(node_id),
+                "profile": _profile_payload("StaleVecUpdated"),
+            },
+        )
+        _parse(result)
+
+    remaining = (
+        await db_session.execute(
+            select(NodeEmbedding).where(NodeEmbedding.node_id == node_id)
+        )
+    ).scalars().all()
+    assert remaining == []
+
+
 async def test_create_access_key_accepts_many_duplicate_profiles(admin_app, db_session):
     """回归：某项目有多份画像时，其他项目的授权不得被误拒。
 

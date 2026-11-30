@@ -21,6 +21,7 @@ create_mcp_server() + monkeypatch 三角色认证，走完整 FastMCP 工具注�
 """
 
 import json
+import os
 import uuid
 
 import pytest
@@ -39,6 +40,26 @@ from mem_lake.gateway.server import create_mcp_server
 def _require_embedding_container(real_embedding_client):
     """依赖真实 embedding 服务；容器未运行时由 real_embedding_client 自动 skip。"""
     yield real_embedding_client
+
+
+@pytest.fixture(autouse=True, scope="class")
+def _enable_embed_on_write():
+    """本类用例依赖审批后的后台补向量（冲突检测 L3 / 检索）。
+
+    conftest 默认在测试库关闭 EMBED_ON_WRITE_ENABLED 以避免跨事件循环的后台任务；
+    本类用例需要真实补向量，因此在类执行期间显式打开并重置 settings 缓存。
+    """
+    from mem_lake.config import get_settings
+
+    old = os.environ.get("EMBED_ON_WRITE_ENABLED")
+    os.environ["EMBED_ON_WRITE_ENABLED"] = "true"
+    get_settings.cache_clear()
+    yield
+    if old is None:
+        os.environ.pop("EMBED_ON_WRITE_ENABLED", None)
+    else:
+        os.environ["EMBED_ON_WRITE_ENABLED"] = old
+    get_settings.cache_clear()
 
 
 # ============================================================================
@@ -850,7 +871,16 @@ async def test_review_approve_receipt_carries_created(
     conflict_hint，Agent 拿不到新建节点 UUID，跨批次补边必须反查。
     """
     project_id = str(uuid.uuid4())
-    system_id = str(uuid.uuid4())
+
+    # publish_requirement 要求 system 存在且 project 已挂载到 system。
+    from mem_lake.knowledge.repository import create_system, set_system_projects
+
+    sys_obj = await create_system(db_session, name=f"receipt-{uuid.uuid4().hex[:8]}")
+    await set_system_projects(
+        db_session, system_id=sys_obj.id, project_ids=[uuid.UUID(project_id)]
+    )
+    await db_session.commit()
+    system_id = str(sys_obj.id)
 
     # 借 publish_requirement 造一个严格模式批次（pm 角色 + 非宽松 key）
     pm = _make_role_app(monkeypatch, role="pm", project_id=project_id)
@@ -882,9 +912,9 @@ async def test_review_approve_receipt_carries_created(
             assert created[0]["node_type"] == "Requirement"
             assert created[0]["node_id"]
     finally:
-        from sqlalchemy import select
+        from sqlalchemy import delete, select
 
-        from mem_lake.knowledge.models import KnowledgeNode
+        from mem_lake.knowledge.models import KnowledgeNode, System, SystemProject
 
         rows = (
             await db_session.execute(
@@ -892,6 +922,11 @@ async def test_review_approve_receipt_carries_created(
             )
         ).scalars().all()
         await _cleanup_nodes(db_session, graph_store, rows)
+        await db_session.execute(
+            delete(SystemProject).where(SystemProject.system_id == sys_obj.id)
+        )
+        await db_session.execute(delete(System).where(System.id == sys_obj.id))
+        await db_session.commit()
 
 
 # ============================================================================
