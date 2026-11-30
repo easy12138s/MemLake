@@ -20,6 +20,7 @@ tsvector 触发器。
 import logging
 
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mem_lake.config import get_settings
@@ -144,6 +145,36 @@ async def init_database() -> None:
                 f"缺少 AGE 图 '{settings.AGE_GRAPH_NAME}'。"
                 "请确认 deploy/init/001_extensions.sql 已执行。"
             )
+
+
+async def check_embedding_dimension(session: AsyncSession, expected: int) -> None:
+    """启动时校验 node_embedding.content_vector 的维度与配置一致。
+
+    维度变更需要重建列 + 全量重嵌，不能只改环境变量；不一致时 fail-fast。
+    """
+    try:
+        result = await session.execute(
+            text(
+                "SELECT format_type(atttypid, atttypmod) "
+                "FROM pg_attribute "
+                "WHERE attrelid = 'node_embedding'::regclass "
+                "AND attname = 'content_vector'"
+            )
+        )
+    except SQLAlchemyError as exc:
+        raise RuntimeError(
+            "无法读取 node_embedding.content_vector 类型：表/列不存在或数据库不可用；"
+            "请先执行 alembic upgrade head"
+        ) from exc
+    actual = result.scalar()
+    if actual is None:
+        raise RuntimeError("node_embedding.content_vector 列不存在，请检查迁移")
+    expected_type = f"vector({expected})"
+    if str(actual) != expected_type:
+        raise RuntimeError(
+            f"embedding 维度不匹配：配置 {expected}，数据库列类型 {actual}。"
+            "维度变更需要迁移并全量重嵌，不能只改 EMBEDDING_DIMENSION。"
+        )
 
 
 async def check_migrations_synced(session: AsyncSession) -> None:

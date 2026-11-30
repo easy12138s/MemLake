@@ -33,6 +33,7 @@ from mem_lake.auth.models import (
     verify_access_key,
 )
 from mem_lake.auth.rbac import validate_role
+from mem_lake.errors import UserInputError
 
 
 class AccessKeyNotFoundError(Exception):
@@ -62,7 +63,7 @@ def _norm_scope(value: Any) -> dict[str, list[Any]]:
     仅接受 dict（取 systems/projects）；非 dict 抛 ValueError。
     """
     if not isinstance(value, dict):
-        raise ValueError(
+        raise UserInputError(
             f"project_scope 必须是 {{systems,projects}} 字典，实际类型: {type(value).__name__}"
         )
     return {
@@ -137,7 +138,7 @@ async def create_access_key(
     不 commit。
     """
     if not validate_role(role):
-        raise ValueError(f"非法角色: {role}")
+        raise UserInputError(f"非法角色: {role}")
 
     scope = _norm_scope(project_scope)
     key_id, plaintext = generate_access_key()
@@ -298,6 +299,9 @@ async def _fetch_access_keys(
     三个 update 函数（scope/systems/mode）更新后重查的共享 helper，
     确保重查逻辑单一实现。
     """
+    # 前面的 text UPDATE 不会自动使 identity map 中的旧对象过期；
+    # 先 expire_all，确保返回的是最新 project_scope（否则回执可能是旧值）。
+    session.expire_all()
     result = await session.execute(
         select(AccessKey)
         .options(defer(AccessKey.key_hash))
@@ -424,6 +428,64 @@ async def update_access_key_systems(
             "role_filter": role_filter,
             "grant_all": grant_all,
             "systems": systems_json,
+        },
+    )
+    return updated
+
+
+async def remove_access_key_systems(
+    session: AsyncSession,
+    *,
+    system_ids: list[uuid.UUID],
+    key_ids: list[uuid.UUID] | None = None,
+    role_filter: str | None = None,
+    grant_all: bool = False,
+    actor: str = "system",
+) -> list[AccessKey]:
+    """从目标 Key 的 scope.systems 中移除指定 system（保留 projects 层）。
+
+    与 update_access_key_systems（只增不减）互补，供最小权限回收使用。
+    不 commit。
+    """
+    target_ids = await _resolve_scope_targets(
+        session, key_ids, role_filter, grant_all
+    )
+    if not target_ids or not system_ids:
+        return []
+
+    systems_json = json.dumps([str(sid) for sid in system_ids])
+    await session.execute(
+        text(
+            "UPDATE access_key SET project_scope = "
+            "jsonb_set(COALESCE(project_scope,'{}')::jsonb, '{systems}', "
+            "(SELECT COALESCE(jsonb_agg(s ORDER BY s), '[]'::jsonb) "
+            " FROM ( "
+            "   SELECT DISTINCT t.value::text AS s "
+            "   FROM jsonb_array_elements_text("
+            "     COALESCE(project_scope->'systems','[]'::jsonb)) t "
+            "   WHERE t.value::text NOT IN ("
+            "     SELECT jsonb_array_elements_text(CAST(:sj AS jsonb))) "
+            " ) kept "
+            ")::jsonb) "
+            "WHERE id IN :ids"
+        ).bindparams(
+            bindparam("sj", systems_json),
+            bindparam("ids", target_ids, expanding=True),
+        )
+    )
+
+    updated = await _fetch_access_keys(session, target_ids)
+    await write_audit_log(
+        session,
+        actor=actor,
+        action="update_system_scope",
+        target_type="access_key",
+        detail={
+            "target_count": len(updated),
+            "key_ids": [str(i) for i in target_ids],
+            "role_filter": role_filter,
+            "grant_all": grant_all,
+            "removed_systems": systems_json,
         },
     )
     return updated

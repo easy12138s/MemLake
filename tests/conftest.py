@@ -13,6 +13,7 @@ knowledge_helpers：function 级，提供各类节点的合法 properties 构造
 """
 
 import asyncio
+import os
 import sys
 import uuid
 from collections.abc import AsyncGenerator
@@ -23,10 +24,44 @@ from unittest.mock import AsyncMock, MagicMock
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
-import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
+# 测试库隔离：必须在导入 mem_lake.db.session 之前覆盖 DATABASE_URL。
+# 规则：TEST_DATABASE_URL 必须是独立的 *_test 库，且不能与生产/开发 URL 相同。
+# 未设置时，unit 测试仍可运行；任何使用 db_session/init_tables 的测试会明确失败。
+_TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
+if _TEST_DATABASE_URL:
+    from sqlalchemy.engine import make_url
 
-from mem_lake.db.session import AsyncSessionLocal
+    _test_url = make_url(_TEST_DATABASE_URL)
+    _db_name = _test_url.database or ""
+    _prod_url = os.environ.get("DATABASE_URL")
+    if not _db_name.endswith("_test"):
+        raise RuntimeError(
+            "TEST_DATABASE_URL 的数据库名必须以 _test 结尾，"
+            f"当前为 {_db_name!r}；拒绝在共享/生产库上运行测试。"
+        )
+    if _prod_url and _TEST_DATABASE_URL == _prod_url:
+        raise RuntimeError(
+            "TEST_DATABASE_URL 不能与 DATABASE_URL 相同；"
+            "请使用独立的 *_test 数据库。"
+        )
+    os.environ["DATABASE_URL"] = _TEST_DATABASE_URL
+    # 后台 embedding worker 默认跨测试事件循环持有连接；测试库场景关闭自动入队。
+    os.environ.setdefault("EMBED_ON_WRITE_ENABLED", "false")
+
+import pytest  # noqa: E402 - 必须先完成 TEST_DATABASE_URL 环境覆盖
+from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
+
+from mem_lake.db.session import AsyncSessionLocal  # noqa: E402
+
+
+def _require_test_database() -> None:
+    """DB fixture 的硬守卫：未显式配置测试库时拒绝运行。"""
+    if not _TEST_DATABASE_URL:
+        pytest.fail(
+            "未设置 TEST_DATABASE_URL。集成/数据库测试必须使用独立的 *_test 库，"
+            "例如：TEST_DATABASE_URL=postgresql+psycopg_async://memlake:memlake@localhost:5432/memlake_test",
+            pytrace=False,
+        )
 
 
 @pytest.fixture(scope="session")
@@ -48,6 +83,7 @@ async def init_tables():
     DDL 在此提交，DML 在 db_session fixture 回滚，两者隔离。
     随后调用 init_knowledge_schema 创建 tsvector 触发器与 RLS 策略（同样 commit）。
     """
+    _require_test_database()
     from mem_lake.db.init import create_tables, init_knowledge_schema
 
     async with AsyncSessionLocal() as session:

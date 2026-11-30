@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [master, "release/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Ruff
+        run: ruff check src tests
+      - name: Unit tests
+        run: pytest tests/unit -q
+
+  # 集成测试需要 PostgreSQL 17 + AGE + pgvector + zhparser（deploy/Dockerfile.pg）。
+  # 当前 CI 只跑 unit/ruff；集成测试在具备自定义 PG 镜像的 nightly/手动 job 中运行，
+  # 且必须使用独立的 *_test 库，禁止在共享库上执行。

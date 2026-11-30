@@ -14,6 +14,20 @@ def test_migration_script_has_single_head():
     assert len(ScriptDirectory.from_config(cfg).get_heads()) == 1
 
 
+def test_revision_ids_fit_alembic_version_column():
+    """revision 字符串必须 <=32，避免 alembic_version.version_num varchar(32) 截断/失败。"""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    cfg = Config()
+    cfg.set_main_option("script_location", "alembic")
+    script = ScriptDirectory.from_config(cfg)
+    for rev in script.walk_revisions():
+        assert len(rev.revision) <= 32, (
+            f"revision id 过长（{len(rev.revision)}>32）: {rev.revision}"
+        )
+
+
 def test_approval_batch_submission_index_name_matches_migration():
     """ORM 索引名必须与 0005/0007 迁移一致，避免 autogenerate 漂移。"""
     from mem_lake.approval.models import ApprovalBatch

@@ -8,11 +8,10 @@ services:
       dockerfile: Dockerfile.pg
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-memlake}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-memlake}
+      # 必须显式设置；不再提供可预测默认口令。本地开发见 docker-compose.dev.yml。
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_DB: ${POSTGRES_DB:-memlake}
-    ports:
-      # 生产环境建议移除本端口映射（或防火墙限制），避免 DB 直连绕过应用层权限
-      - "5432:5432"
+    # 默认不发布数据库端口。需要本机直连时使用 docker-compose.dev.yml。
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./init:/docker-entrypoint-initdb.d
@@ -37,9 +36,7 @@ services:
         DOWNLOAD_RERANK_MODEL: ${DOWNLOAD_RERANK_MODEL:-true}
         TORCH_CUDA: ${TORCH_CUDA:-false}
         EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
-    ports:
-      # 生产环境建议移除本端口映射（或防火墙限制），仅保留容器网络内访问
-      - "8001:8001"
+    # 默认不发布 embedding 端口；仅容器网络内访问。
     environment:
       # 推理设备：默认 cpu；GPU（TORCH_CUDA=true）时改为 cuda
       DEVICE: ${EMBEDDING_DEVICE:-cpu}
@@ -89,7 +86,7 @@ services:
     environment:
       # 凭据变量化贯穿（AUDIT §2.7）：修改 .env 中 POSTGRES_* 即可换密码，
       # compose 变量替换在 environment 层生效（此前硬编码导致 .env 修改无效）
-      DATABASE_URL: postgresql+psycopg_async://${POSTGRES_USER:-memlake}:${POSTGRES_PASSWORD:-memlake}@postgres:5432/${POSTGRES_DB:-memlake}
+      DATABASE_URL: postgresql+psycopg_async://${POSTGRES_USER:-memlake}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-memlake}
       EMBEDDING_HOST: embedding
       EMBEDDING_PORT: "8001"
       # 可视化控制台（默认不启动）

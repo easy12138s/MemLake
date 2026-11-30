@@ -16,7 +16,7 @@ PM 调研了半天需求，AI 帮忙梳理了 PRD、分析了影响范围、检�
 
 ```bash
 cp .env.example .env
-docker compose -f deploy/docker-compose.yml up -d --build
+docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
 ```
 
 三个容器：PostgreSQL（pgvector + Apache AGE + zhparser）、Embedding 服务（Qwen3-Embedding-0.6B）、Mem Lake 应用。MCP 网关在 `http://localhost:8000/mcp`。

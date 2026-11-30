@@ -6,7 +6,7 @@
 - 由 `create_all` 建的库（ix_）→ 改名为 idx_（与 0005/线上一致）；
 - 正常 alembic 升级的库（已是 idx_）→ 保持不动（幂等）。
 
-Revision ID: 0007_rename_approval_batch_submission_index
+Revision ID: 0007_fix_submission_idx
 Revises: 0006_node_external_id_index
 Create Date: 2026-11-26 13:00:00.000000
 
@@ -16,7 +16,7 @@ from typing import Sequence, Union
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "0007_rename_approval_batch_submission_index"
+revision: str = "0007_fix_submission_idx"
 down_revision: Union[str, Sequence[str], None] = "0006_node_external_id_index"
 
 

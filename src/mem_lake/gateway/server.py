@@ -120,6 +120,7 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[Any]:
     get_lifespan_context() cast 取回），两者在运行时等价，故用 Any 兼容。
     """
     settings = get_settings()
+    settings.validate_runtime()
     logger.info(
         "初始化 lifespan 资源：embedding=%s:%d, graph=%s",
         settings.EMBEDDING_HOST,
@@ -130,6 +131,7 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[Any]:
     # DB 初始化：检查扩展 + 建业务表 + tsvector 触发器 + Alembic 迁移版本校验。
     # 项目隔离由应用层 validate_project_access + FilterSpec 实现（见 db/init.py 设计说明）。
     from mem_lake.db.init import (
+        check_embedding_dimension,
         check_migrations_synced,
         create_tables,
         init_database,
@@ -144,6 +146,10 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[Any]:
         await create_tables(session)
         await init_knowledge_schema(session)
         await session.commit()
+    async with AsyncSessionLocal() as session:
+        await check_embedding_dimension(
+            session, int(settings.EMBEDDING_DIMENSION)
+        )
     logger.info("业务表与 schema 初始化完成")
 
     # Alembic 迁移版本校验（create_tables 之后，确保增量迁移未被遗漏登记）
@@ -200,11 +206,14 @@ def create_mcp_server() -> FastMCP:
         cache_ttl=300,
         cache_scope="private",
         # auth 不设：AccessKeyAuthMiddleware 负责 X-MCP-Key 认证 + 设置 scope["user"]
+        # 顺序：Auth(on_request) → RateLimit → Audit → RBAC。
+        # RateLimit 先挡住高频请求，Audit 包住 RBAC 以记录授权拒绝；
+        # 未认证拒绝不逐条写审计（认证层已记安全事件），避免拒绝请求刷爆审计表。
         middleware=[
             AccessKeyAuthMiddleware(),
-            RBACMiddleware(),
             RateLimitMiddleware(),
             AuditLogMiddleware(),
+            RBACMiddleware(),
         ],
         lifespan=app_lifespan,
     )

@@ -36,6 +36,13 @@ MCP_TOOL_DURATION = Histogram(
     buckets=(0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10),
 )
 
+# 安全事件（认证失败/限流拒绝/授权拒绝）。用于告警与拒绝审计采样。
+SECURITY_EVENTS = Counter(
+    "memlake_security_events_total",
+    "安全事件次数",
+    ["event"],
+)
+
 # 审批批次终态
 APPROVAL_BATCHES = Counter(
     "memlake_approval_batches_total",

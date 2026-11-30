@@ -22,7 +22,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import uuid4
 
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import McpError, ToolError
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.dependencies import (
     get_access_token,
@@ -44,12 +44,20 @@ from mem_lake.observability.logging import (
     bind_request_context,
     clear_request_context,
 )
-from mem_lake.observability.metrics import MCP_TOOL_CALLS, MCP_TOOL_DURATION
+from mem_lake.observability.metrics import (
+    MCP_TOOL_CALLS,
+    MCP_TOOL_DURATION,
+    SECURITY_EVENTS,
+)
 
 logger = logging.getLogger("mem_lake.gateway.middleware")
 
 # 限流时间窗口（秒），与 QPS 配合计算桶容量
 RATE_LIMIT_WINDOW_SEC = 1
+
+# 拒绝审计采样：同一 Key 每 60s 最多写一条限流拒绝审计，避免被刷爆审计表。
+_DENIED_AUDIT_INTERVAL_SEC = 60.0
+_DENIED_AUDIT_LAST: dict[str, float] = {}
 
 
 class AccessKeyAuthMiddleware(Middleware):
@@ -75,10 +83,76 @@ class AccessKeyAuthMiddleware(Middleware):
     不一致 raise McpError(code=-32020)。
     """
 
+    def __init__(self) -> None:
+        settings = get_settings()
+        # 认证失败限流：只统计未携带 Key / 认证失败 / 认证 DB 异常的尝试。
+        # 成功认证的请求不计数，避免正常流量被 IP 级窗口误伤（反向代理下
+        # 所有客户端共享代理 IP，按请求计数会变成全局限流）。
+        self._auth_qps = max(1, int(settings.MCP_AUTH_RATE_LIMIT_QPS))
+        self._auth_failures: dict[str, deque[float]] = defaultdict(deque)
+
+    def _request_client_key(self) -> str:
+        """失败限流 key：优先客户端 IP；无法获取时退化为固定桶。"""
+        try:
+            request = get_http_request()
+            client = getattr(request, "client", None)
+            host = getattr(client, "host", None)
+            return str(host or "unknown")
+        except RuntimeError:
+            return "unknown"
+
+    def _prune_bucket(
+        self, client_key: str, *, create: bool
+    ) -> deque[float] | None:
+        """返回窗口内的失败时间桶；create=True 时按需创建并做内存上限治理。"""
+        now = time.time()
+        bucket = self._auth_failures.get(client_key)
+        if bucket is not None:
+            while bucket and bucket[0] < now - RATE_LIMIT_WINDOW_SEC:
+                bucket.popleft()
+            if not bucket:
+                del self._auth_failures[client_key]
+                bucket = None
+        if bucket is None and create:
+            # 防止伪造海量来源 IP 撑爆内存：超过上限时清一次过期桶。
+            if len(self._auth_failures) >= 10_000:
+                for key in list(self._auth_failures):
+                    old = self._auth_failures[key]
+                    while old and old[0] < now - RATE_LIMIT_WINDOW_SEC:
+                        old.popleft()
+                    if not old:
+                        del self._auth_failures[key]
+                if len(self._auth_failures) >= 10_000:
+                    del self._auth_failures[next(iter(self._auth_failures))]
+            bucket = self._auth_failures[client_key] = deque()
+        return bucket
+
+    def _is_auth_blocked(self, client_key: str) -> bool:
+        """窗口内失败次数达到阈值则拒绝后续请求。"""
+        bucket = self._prune_bucket(client_key, create=False)
+        return bucket is not None and len(bucket) >= self._auth_qps
+
+    def _record_auth_failure(self, client_key: str) -> None:
+        """记录一次失败尝试；仅失败路径调用，成功认证不得调用。"""
+        bucket = self._prune_bucket(client_key, create=True)
+        assert bucket is not None
+        bucket.append(time.time())
+
     async def on_request(
         self, context: MiddlewareContext, call_next: Callable[..., Awaitable[Any]]
     ) -> Any:
         """提取 X-MCP-Key → 异步认证 → 设置 request.scope["user"]。"""
+        client_key = self._request_client_key()
+        if self._is_auth_blocked(client_key):
+            SECURITY_EVENTS.labels(event="auth_rate_limited").inc()
+            raise McpError(
+                code=-32000,
+                message=(
+                    f"认证失败请求过于频繁（>{self._auth_qps}/s），请稍后重试；"
+                    "如 Key 刚轮换请更新客户端配置"
+                ),
+            )
+
         # include authorization：FastMCP 默认剔除 credential 头，Bearer 兼容需要显式包含
         headers = get_http_headers(include={"authorization"})
 
@@ -91,8 +165,10 @@ class AccessKeyAuthMiddleware(Middleware):
         # 提取 Access Key
         access_key_plain = extract_access_key_from_headers(headers)
         if not access_key_plain:
-            # 未提供 Access Key：不设置 scope["user"]，由 RBACMiddleware 拒绝。
-            # 记 WARNING 便于定位「客户端 tools/list 为空」的配置问题（不带 Key 明文）。
+            # 未提供 Access Key：保持既有语义（不设置 scope["user"]，由 RBAC 拒绝/空列表），
+            # 但记录安全事件，便于发现错误配置或探测。
+            self._record_auth_failure(client_key)
+            SECURITY_EVENTS.labels(event="unauthenticated").inc()
             logger.warning(
                 "MCP 请求未携带 Access Key（method=%s, has_authorization=%s）；"
                 "检查客户端 X-MCP-Key 头或 Authorization: Bearer",
@@ -105,12 +181,20 @@ class AccessKeyAuthMiddleware(Middleware):
         try:
             async with AsyncSessionLocal() as session:
                 auth_result = await authenticate_access_key(session, access_key_plain)
-        except Exception:
+        except Exception as exc:
+            # 认证基础设施故障不是“凭证无效”：明确报错，避免客户端误判 Key 失效。
+            self._record_auth_failure(client_key)
+            SECURITY_EVENTS.labels(event="auth_db_error").inc()
             logger.exception("Access Key 认证查询失败")
-            return await call_next(context)
+            raise McpError(
+                code=-32603,
+                message="认证服务暂时不可用，请稍后重试",
+            ) from exc
 
         if auth_result is None:
             # 认证失败：不设置 scope["user"]，由 RBACMiddleware 拒绝
+            self._record_auth_failure(client_key)
+            SECURITY_EVENTS.labels(event="invalid_access_key").inc()
             logger.warning(
                 "Access Key 认证失败（method=%s）；Key 可能已吊销/轮换",
                 getattr(context.message, "method", None),
@@ -230,6 +314,34 @@ class RateLimitMiddleware(Middleware):
         # 桶容量上限：当前 qps=100 单实例下，任意活跃 key 数远超该值极不可达
         self._max_buckets = 10000
 
+    async def _audit_denial(self, client_key: str, tool_name: str) -> None:
+        """采样写入限流拒绝审计（同一 Key 每窗口最多一条）。"""
+        now = time.time()
+        last = _DENIED_AUDIT_LAST.get(client_key, 0.0)
+        if now - last < _DENIED_AUDIT_INTERVAL_SEC:
+            return
+        if len(_DENIED_AUDIT_LAST) >= 10_000:
+            _DENIED_AUDIT_LAST.clear()
+        _DENIED_AUDIT_LAST[client_key] = now
+        try:
+            from mem_lake.audit.service import write_audit_log
+
+            async with AsyncSessionLocal() as session:
+                await write_audit_log(
+                    session,
+                    actor=client_key,
+                    action="tool_call",
+                    target_type="tool",
+                    detail={
+                        "tool_name": tool_name,
+                        "result_status": "rate_limited",
+                        "error_message": "rate limit exceeded",
+                    },
+                )
+                await session.commit()
+        except Exception:  # noqa: BLE001 - 审计失败不改变限流结果
+            logger.exception("限流拒绝审计写入失败")
+
     def _prune(self, now: float) -> None:
         """全表清扫：删除所有过期/空桶，返回清理后的条数。"""
         expired_before = len(self._buckets)
@@ -254,6 +366,7 @@ class RateLimitMiddleware(Middleware):
 
         # 限流 key：Access Key ID
         client_key = access_token.client_id or "anonymous"
+        tool_name = getattr(context.message, "name", "unknown")
         now = time.time()
         bucket = self._buckets.get(client_key)
 
@@ -272,6 +385,8 @@ class RateLimitMiddleware(Middleware):
                 bucket = None
 
         if bucket is not None and len(bucket) >= self._qps:
+            SECURITY_EVENTS.labels(event="rate_limited").inc()
+            await self._audit_denial(client_key, tool_name)
             raise ToolError(
                 f"限流：超过 {self._qps} QPS 限制（Access Key: {client_key[:8]}...）"
             )
@@ -352,28 +467,42 @@ class AuditLogMiddleware(Middleware):
                 operation_id,
             )
 
-            # 写审计日志（独立 session，不影响工具事务）
+            # 未认证拒绝不逐条写审计（攻击者可刷爆审计表）；认证层已记安全事件。
+            # 已认证用户的 RBAC 拒绝仍逐条审计（可追溯）。
             try:
-                async with AsyncSessionLocal() as session:
-                    from mem_lake.audit.service import write_audit_log
+                if not (actor == "anonymous" and result_status != "success"):
+                    # 写审计日志（独立 session，不影响工具事务）
+                    try:
+                        async with AsyncSessionLocal() as session:
+                            from mem_lake.audit.service import write_audit_log
 
-                    await write_audit_log(
-                        session,
-                        actor=actor,
-                        action="tool_call",
-                        target_type="tool",
-                        detail={
-                            "tool_name": tool_name,
-                            "operation_id": operation_id,
-                            "result_status": result_status,
-                            "error_message": error_message,
-                            "duration_ms": round(duration_ms, 2),
-                        },
-                    )
-                    await session.commit()
-            except Exception:
-                # 审计日志写入失败不影响工具调用结果
-                logger.exception("审计日志写入失败")
+                            await write_audit_log(
+                                session,
+                                actor=actor,
+                                action="tool_call",
+                                target_type="tool",
+                                detail={
+                                    "tool_name": tool_name,
+                                    "operation_id": operation_id,
+                                    "action": arguments.get("action"),
+                                    "system_id": (
+                                        str(arguments["system_id"])
+                                        if arguments.get("system_id")
+                                        else None
+                                    ),
+                                    "project_id": (
+                                        str(project_id) if project_id else None
+                                    ),
+                                    "result_status": result_status,
+                                    "error_message": error_message,
+                                    "duration_ms": round(duration_ms, 2),
+                                },
+                            )
+                            await session.commit()
+                    except Exception:
+                        # 审计日志写入失败不影响工具调用结果
+                        logger.exception("审计日志写入失败")
             finally:
                 # 清理请求上下文绑定，防止跨请求泄漏到下一调用
+                #（含 CancelledError 等 BaseException 路径）
                 clear_request_context()

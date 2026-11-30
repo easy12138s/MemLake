@@ -25,13 +25,13 @@ cp .env.example .env
 
 `DATABASE_URL` 在 Compose 环境下由 `docker-compose.yml` 按 `POSTGRES_USER/PASSWORD/DB` 变量拼装，无需手动改。
 
-生产环境请修改 `.env` 中的数据库密码（默认 `memlake`/`memlake`）与 Access Key，不要使用默认值。注意：`POSTGRES_PASSWORD` 仅在 `pg_data` 卷**首次初始化**时生效；已有部署改密码需同步执行 `ALTER USER memlake WITH PASSWORD '<新密码>'`（或重建数据卷——会丢数据，先备份）。
+生产环境必须在 `.env` 中显式设置强随机 `POSTGRES_PASSWORD`（留空时 compose 拒绝启动）与 Access Key，不存在默认口令。应用容器入口会用 `POSTGRES_*` 重新组装 `DATABASE_URL` 并对密码做 percent-encode，含 `@ : / ? #` 也可安全使用；非 Compose 直连时需自行 percent-encode `DATABASE_URL` 中的口令。注意：`POSTGRES_PASSWORD` 仅在 `pg_data` 卷**首次初始化**时生效；已有部署改密码需同步执行 `ALTER USER memlake WITH PASSWORD '<新密码>'`（或重建数据卷——会丢数据，先备份）。
 
 ### 2. 构建启动
 
 ```bash
 cd deploy
-docker compose up -d --build
+docker compose --env-file ../.env up -d --build
 ```
 
 首次构建需编译 AGE/pgvector/zhparser 扩展 + 下载 Embedding 模型，约 15-20 分钟。
@@ -67,7 +67,7 @@ EMBEDDING_API_MODEL=text-embedding-3-small
 
 ```bash
 cd deploy
-docker compose up -d --build   # remote 模式下不下载模型，构建更快、镜像更小
+docker compose --env-file ../.env up -d --build   # remote 模式下不下载模型，构建更快、镜像更小
 ```
 
 `remote` 模式下 embedding 容器只装轻量转发依赖（无 torch/模型）；精排（rerank）禁用，检索自动回退 RRF 原序。
@@ -181,10 +181,10 @@ docker compose restart            # 全部
 
 ```bash
 git pull
-docker compose up -d --build
+docker compose --env-file ../.env up -d --build
 ```
 
-Schema 说明：业务表 schema 变更由 Alembic 迁移管理（`alembic/versions/`），mem-lake 容器 CMD 先执行 `alembic upgrade head`（幂等）再启动应用；应用启动后校验 `alembic_version` 与迁移脚本目录一致，不一致拒绝启动并在日志中给出处置命令。新增列用 nullable 无默认值在线加列避免表重写。`create_tables()` 保留作为 v1.0.x 过渡期兜底，tsvector 触发器由 `init_knowledge_schema()` 存在性守卫处理（已存在跳过 DDL、缺失才重建）。
+Schema 说明：业务表 schema 变更由 Alembic 迁移管理（`alembic/versions/`），mem-lake 容器 CMD 先执行 `alembic upgrade head`（幂等）再启动应用；应用启动后校验 `alembic_version` 与迁移脚本目录一致，不一致拒绝启动并在日志中给出处置命令。`0008_audit_action_idx` 使用普通 `CREATE INDEX`，存量审计表较大时会短暂阻塞写入，升级请安排在维护窗口。新增列用 nullable 无默认值在线加列避免表重写。`create_tables()` 保留作为 v1.0.x 过渡期兜底，tsvector 触发器由 `init_knowledge_schema()` 存在性守卫处理（已存在跳过 DDL、缺失才重建）。
 
 存量 v1.0.0 部署原地升级（保留数据）：
 
@@ -252,3 +252,17 @@ docker compose logs embedding
 cd deploy
 ./restore.sh --yes backups/latest.dump
 ```
+
+## 安全基线（生产必读）
+
+- **必须修改默认口令**：`.env` 的 `POSTGRES_PASSWORD` 留空时 compose 会拒绝启动；`DATABASE_URL` 中的口令必须与之同步。Compose 部署由应用入口重新组装 URL 并 percent-encode 密码；非 Compose 直连需自行编码。
+- **认证失败限流**：`MCP_AUTH_RATE_LIMIT_QPS` 按来源 IP 统计未携带 Key / 认证失败 / 认证 DB 异常的尝试（1 秒窗口），成功认证的请求不计数。反向代理部署时所有客户端共享代理 IP 的失败预算，建议在网关层同时配置认证失败封禁。
+- **默认不暴露数据库/向量服务**：`docker-compose.yml` 不再发布 `5432`/`8001`。本机开发需要直连时使用：
+  ```bash
+  cd deploy
+  docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+  ```
+  生产环境不要使用 `docker-compose.dev.yml`；只通过反向代理暴露 HTTPS 443（或内网 8000）。
+- **TLS/反向代理**：MCP 的 `X-MCP-Key` 是明文头，公网/跨网络部署必须由 Nginx/Caddy/Traefik 终止 TLS，并传递 `X-Forwarded-Proto: https`；`MCP_PUBLIC_URL` 使用 `https://` 地址。
+- **embedding 服务**：默认仅容器网络访问。remote 模式会使用第三方 `EMBEDDING_API_KEY`，绝不能把 `8001` 暴露到公网。
+- **备份权限**：`deploy/backup.sh` 已设置 `umask 077`，备份文件仅属主可读；请同时保护备份目录和宿主机磁盘。
