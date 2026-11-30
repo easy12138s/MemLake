@@ -13,6 +13,8 @@ from datetime import datetime
 from sqlalchemy import ARRAY, Text, cast
 from sqlalchemy.sql.elements import ColumnElement
 
+from mem_lake.errors import UserInputError
+
 # 注意：mem_lake.knowledge 的任何模块级导入（含 schema）都会触发
 # knowledge.__init__ → repository → filters（部分初始化）的循环
 #（test_fusion 单独收集时实触发）——KnowledgeNode 与 NODE_TYPES
@@ -49,11 +51,11 @@ class FilterSpec:
 
             invalid = set(self.node_types) - NODE_TYPES
             if invalid:
-                raise ValueError(
+                raise UserInputError(
                     f"非法节点类型: {sorted(invalid)}，合法类型: {sorted(NODE_TYPES)}"
                 )
         if self.tags_op not in ("all", "any"):
-            raise ValueError(
+            raise UserInputError(
                 f"非法 tags_op: {self.tags_op!r}，合法值: all/any"
             )
 

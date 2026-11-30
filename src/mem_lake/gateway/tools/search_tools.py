@@ -31,8 +31,12 @@ from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field, computed_field
 
 from mem_lake.config import get_settings
+from mem_lake.errors import UserInputError
+from mem_lake.gateway.access import is_node_visible
 from mem_lake.gateway.dependencies import (
+    get_current_project_scope,
     get_current_role,
+    get_current_system_scope,
     readonly_session,
     validate_project_access,
     validate_system_access,
@@ -40,6 +44,7 @@ from mem_lake.gateway.dependencies import (
 from mem_lake.gateway.tools._shared import (
     READ_TOOL_ANNOTATIONS,
     get_lifespan_context,
+    is_vector_degraded,
     resolve_and_validate_scope,
     to_tool_error,
 )
@@ -50,7 +55,7 @@ from mem_lake.knowledge.repository import (
     get_system_project_ids,
     list_nodes_by_project,
 )
-from mem_lake.knowledge.schema import SchemaValidationError
+from mem_lake.knowledge.schema import NODE_TYPES, SchemaValidationError
 from mem_lake.search.filters import FilterSpec
 from mem_lake.search.fusion import SearchResult, hybrid_search
 from mem_lake.search.tag_expansion import expand_tags_for_project
@@ -113,6 +118,13 @@ class HybridSearchOutput(BaseModel):
         default=False,
         description="候选池是否大于本页 top_n（true=还有更多候选，翻大 top_n 可取）",
     )
+    degraded: bool = Field(
+        default=False,
+        description="检索引擎是否降级（如 embedding 不可用，仅返回全文结果）",
+    )
+    degraded_reason: str | None = Field(
+        default=None, description="降级原因（degraded=true 时）"
+    )
 
     @computed_field  # type: ignore[prop-decorator, untyped-decorator]
     @property
@@ -157,6 +169,12 @@ class ConflictCheckOutput(BaseModel):
     suggestion: str | None = Field(
         default=None, description="建议动作：review/manual_merge/None"
     )
+    degraded: bool = Field(
+        default=False, description="向量引擎是否降级；true 时冲突结果不完整"
+    )
+    degraded_reason: str | None = Field(
+        default=None, description="降级原因"
+    )
 
 
 class KnowledgeNodeOutput(BaseModel):
@@ -180,6 +198,9 @@ class ListKnowledgeOutput(BaseModel):
     total: int = Field(description="返回数量（非总数）")
     limit: int = Field(description="当前分页上限")
     offset: int = Field(description="当前分页偏移")
+    truncated: bool = Field(
+        default=False, description="是否因 limit 上限截断（true=还有更多）"
+    )
 
 
 def _build_fulltext_query(query: str, match_mode: str) -> str:
@@ -197,7 +218,7 @@ def _build_fulltext_query(query: str, match_mode: str) -> str:
         if len(terms) <= 1:
             return query
         return " OR ".join(terms)
-    raise ValueError(f"非法 match_mode: {match_mode!r}，合法值: all/any")
+    raise UserInputError(f"非法 match_mode: {match_mode!r}，合法值: all/any")
 
 
 # tsquery lexeme 解析：从 websearch_to_tsquery 的文本形态提取分词结果，
@@ -328,7 +349,7 @@ def register_search_tools(mcp: FastMCP) -> None:
                 async with readonly_session() as session:
                     pids = await get_system_project_ids(session, system_id=system_id)
                 if not pids:
-                    raise ValueError(
+                    raise UserInputError(
                         f"system {system_id} 下未挂载任何项目，无资产可检索"
                         "（admin 可用 manage_system add_projects 挂载）"
                     )
@@ -374,23 +395,72 @@ def register_search_tools(mcp: FastMCP) -> None:
         用途边界：本工具做**变更影响范围**遍历。若只想看某需求的**直接关联节点**，用 get_requirement_context。
         """
         try:
-            if project_id is not None:
-                validate_project_access(project_id)
             lifespan_ctx = get_lifespan_context()
+            role = get_current_role()
+            project_scope = get_current_project_scope()
+            system_scope = get_current_system_scope()
 
             async with readonly_session() as session:
-                if project_id is None:
-                    # 不传 project_id 时按需求自身归属校验：悬浮需求
-                    # （project=None）走 system 权限，纯 system 绑定 Key 可直接调用
-                    anchor = await get_node(session, requirement_id)
+                # 始终加载并校验锚点；显式 project_id 不能再绕过锚点归属。
+                anchor = await get_node(session, requirement_id)
+                if not await is_node_visible(
+                    session,
+                    node=anchor,
+                    role=role,
+                    project_scope=project_scope,
+                    system_scope=system_scope,
+                ):
+                    raise ToolError(
+                        f"权限拒绝：需求 {requirement_id} 不在当前 Key 的可见范围"
+                    )
+
+                if project_id is not None:
                     if anchor.project_id is not None:
-                        validate_project_access(anchor.project_id)
-                    elif anchor.system_id is not None:
-                        validate_system_access(anchor.system_id)
-                    elif get_current_role() != "admin":
-                        raise ToolError(
-                            f"需求 {requirement_id} 无 project/system 归属，非 admin 无权访问"
+                        if anchor.project_id != project_id:
+                            raise ToolError(
+                                f"参数校验失败：project_id {project_id} 与需求实际归属 "
+                                f"{anchor.project_id} 不一致"
+                            )
+                    else:
+                        if anchor.system_id is None:
+                            raise ToolError(
+                                "参数校验失败：悬浮需求无 system 归属，无法校验 project_id"
+                            )
+                        mounted = await get_system_project_ids(
+                            session, system_id=anchor.system_id
                         )
+                        if project_id not in mounted:
+                            raise ToolError(
+                                f"参数校验失败：project_id {project_id} 不在需求所在 "
+                                f"system {anchor.system_id} 的项目清单内"
+                            )
+
+                # 结果可见域：admin 不限；显式 project_id 只限该项目；
+                # 否则 project_scope ∪ system_scope 下全部挂载项目。
+                allowed_projects: set[str] | None = None
+                if role != "admin":
+                    if project_id is not None:
+                        # 显式 project_id：至少限制在该项目，避免用 system 权限
+                        # 把其他项目资产混进来。
+                        allowed_projects = {str(project_id)}
+                    elif system_scope:
+                        # system-bound Key 的影响分析保持 system 维度可见
+                        # （既有契约；资产可能尚未通过 SystemProject 挂载）。
+                        allowed_projects = None
+                    else:
+                        allowed_projects = {str(pid) for pid in project_scope}
+
+                def _visible_section(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                    if allowed_projects is None:
+                        return items
+                    out: list[dict[str, Any]] = []
+                    for item in items:
+                        props = item.get("properties") or {}
+                        pid = props.get("project_id")
+                        if pid is not None and str(pid) in allowed_projects:
+                            out.append(item)
+                    return out
+
                 graph_searcher = _get_graph_searcher(lifespan_ctx)
                 result = await graph_searcher.impact_analysis(
                     session,
@@ -400,11 +470,11 @@ def register_search_tools(mcp: FastMCP) -> None:
                 return ImpactScopeOutput(
                     requirement_id=requirement_id,
                     requirement=result.get("requirement"),
-                    codes=result.get("codes", []),
-                    dependencies=result.get("dependencies", []),
-                    solutions=result.get("solutions", []),
-                    design_intents=result.get("design_intents", []),
-                    pitfalls=result.get("pitfalls", []),
+                    codes=_visible_section(result.get("codes", [])),
+                    dependencies=_visible_section(result.get("dependencies", [])),
+                    solutions=_visible_section(result.get("solutions", [])),
+                    design_intents=_visible_section(result.get("design_intents", [])),
+                    pitfalls=_visible_section(result.get("pitfalls", [])),
                 )
         except Exception as e:
             raise to_tool_error(e) from e
@@ -479,21 +549,35 @@ def register_search_tools(mcp: FastMCP) -> None:
         """
         try:
             validate_project_access(project_id)
+            if status not in ("approved", "archived", None):
+                raise UserInputError(
+                    f"非法 status: {status!r}，合法值: approved/archived/None"
+                )
+            if node_type is not None and node_type not in NODE_TYPES:
+                raise UserInputError(
+                    f"非法 node_type: {node_type!r}，合法值: {sorted(NODE_TYPES)}"
+                )
+            limit = max(1, min(int(limit), 200))
+            offset = max(0, int(offset))
             async with readonly_session() as session:
-                nodes = await list_nodes_by_project(
+                # 多取 1 条判断是否还有下一页，避免“恰好 limit 条”误报 truncated。
+                rows = await list_nodes_by_project(
                     session,
                     project_id=project_id,
                     node_type=node_type,
                     status=status,
-                    limit=limit,
+                    limit=limit + 1,
                     offset=offset,
                 )
+                truncated = len(rows) > limit
+                nodes = rows[:limit]
                 return ListKnowledgeOutput(
                     project_id=project_id,
                     nodes=[_to_knowledge_node_output(n) for n in nodes],
                     total=len(nodes),
                     limit=limit,
                     offset=offset,
+                    truncated=truncated,
                 )
         except Exception as e:
             raise to_tool_error(e) from e
@@ -528,6 +612,12 @@ async def _check_requirement_conflicts_core(
 
     async with readonly_session() as session:
         target_node = await get_node(session, requirement_id)
+        # 无论显式 scope 还是省略，都按目标节点自身归属做权限校验，
+        # 避免“传一个自己有权访问的 project_id + 别人的 requirement_id”绕过。
+        if target_node.project_id is not None:
+            validate_project_access(target_node.project_id)
+        elif target_node.system_id is not None:
+            validate_system_access(target_node.system_id)
 
     if project_id is None and system_id is None:
         if target_node.project_id is not None:
@@ -537,10 +627,11 @@ async def _check_requirement_conflicts_core(
             validate_system_access(target_node.system_id)
             system_id = target_node.system_id
         else:
-            raise ValueError("需求既无项目也无 system 归属，无法确定冲突候选域")
+            raise UserInputError("需求既无项目也无 system 归属，无法确定冲突候选域")
 
     if threshold is None:
         threshold = get_settings().CONFLICT_SIMILARITY_THRESHOLD
+    top_n = max(1, min(int(top_n), 200))
 
     query_text = build_embed_text(
         target_node.type,
@@ -561,12 +652,20 @@ async def _check_requirement_conflicts_core(
         filters=filters,
     )
 
+    degraded_map = result.get("degraded") or {}
+    degraded = bool(degraded_map)
+    vector_degraded = is_vector_degraded(degraded_map)
     raw_conflicts = [
         r
         for r in result.get("fused", [])
         if r.node_id != requirement_id
         and r.score is not None
-        and (r.score_kind == "fulltext" or r.score >= threshold)
+        # 仅向量/embedding 降级时 fulltext-only 命中不能当作语义冲突
+        #（graph/tsquery 故障不影响全文候选的可信度）
+        and (
+            (r.score_kind == "fulltext" and not vector_degraded)
+            or r.score >= threshold
+        )
     ]
     ready_ids: set[uuid.UUID] = set()
     if raw_conflicts:
@@ -592,6 +691,12 @@ async def _check_requirement_conflicts_core(
         conflicts=conflicts,
         threshold=threshold,
         suggestion=suggestion,
+        degraded=degraded,
+        degraded_reason=(
+            "; ".join(f"{k}: {v}" for k, v in degraded_map.items())
+            if isinstance(degraded_map, dict) and degraded_map
+            else None
+        ),
     )
 
 
@@ -627,6 +732,7 @@ async def _run_hybrid_search(
     出参仅含 fused（融合+精排后的最终结果）——引擎原始明细为调试数据，不入出参。
     """
     lifespan_ctx = get_lifespan_context()
+    top_n = max(1, min(int(top_n), 200))
 
     effective_tags = tags
     if semantic_tags and tags and project_id is not None:
@@ -700,6 +806,12 @@ async def _run_hybrid_search(
                 session, [r.node_id for r in fused_raw]
             )
 
+    degraded_map = result.get("degraded") or {}
+    degraded_reason = (
+        "; ".join(f"{k}: {v}" for k, v in degraded_map.items())
+        if isinstance(degraded_map, dict)
+        else None
+    )
     return HybridSearchOutput(
         query=query,
         fused=[
@@ -713,6 +825,8 @@ async def _run_hybrid_search(
         query_terms=_parse_tsquery_lexemes(result.get("fulltext_tsquery", "")),
         candidates_total=candidates_total,
         truncated=candidates_total > len(fused_raw),
+        degraded=bool(degraded_map),
+        degraded_reason=degraded_reason,
     )
 
 

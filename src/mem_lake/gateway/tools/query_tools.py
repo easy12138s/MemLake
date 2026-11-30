@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from mem_lake.audit.service import query_audit_logs
 from mem_lake.auth.models import AccessKey
+from mem_lake.errors import UserInputError
 from mem_lake.gateway.dependencies import (
     get_current_project_scope,
     get_current_role,
@@ -411,10 +412,12 @@ def register_query_tools(mcp: FastMCP) -> None:
             if fields is not None:
                 unknown = set(fields) - allowed_fields
                 if unknown:
-                    raise ValueError(
+                    raise UserInputError(
                         f"非法 fields: {sorted(unknown)}，可选: {sorted(allowed_fields)}"
                     )
 
+            limit = min(max(limit, 1), 200)
+            offset = max(offset, 0)
             async with readonly_session() as session:
                 rows, total = await list_requirements_repo(
                     session,
@@ -426,8 +429,8 @@ def register_query_tools(mcp: FastMCP) -> None:
                     external_id=external_id,
                     tags=tuple(tags) if tags else None,
                     tags_op=tags_op,
-                    limit=min(max(limit, 1), 200),
-                    offset=max(offset, 0),
+                    limit=limit,
+                    offset=offset,
                 )
                 # node_id/title 为恒回字段（引用键+可读名），fields 只裁可选维度
                 keep = (set(fields) | {"node_id", "title"}) if fields is not None else None
@@ -448,7 +451,7 @@ def register_query_tools(mcp: FastMCP) -> None:
 
                 return ListRequirementsOutput(
                     total=total,
-                    limit=min(max(limit, 1), 200),
+                    limit=limit,
                     offset=offset,
                     items=[_item(r) for r in rows],
                 )
@@ -544,7 +547,7 @@ def register_query_tools(mcp: FastMCP) -> None:
         """
         try:
             if not 1 <= depth <= 5:
-                raise ValueError("depth 必须在 1~5 之间")
+                raise UserInputError("depth 必须在 1~5 之间")
 
             lifespan_ctx = get_lifespan_context()
 
@@ -692,6 +695,8 @@ def register_query_tools(mcp: FastMCP) -> None:
             # 项目权限校验（admin 不受限于 project_id）
             if project_id is not None:
                 validate_project_access(project_id)
+            limit = max(1, min(int(limit), 200))
+            offset = max(0, int(offset))
 
             async with readonly_session() as session:
                 logs = await query_audit_logs(
@@ -900,7 +905,7 @@ async def _get_project_info_core(
 
     elif action == "get":
         if project_id is None:
-            raise ValueError("get 操作必须指定 project_id")
+            raise UserInputError("get 操作必须指定 project_id")
         validate_fn(project_id)
         nodes = await list_fn(project_ids=[project_id], limit=1)
         project = _to_project_info(nodes[0], include_profile) if nodes else None
@@ -931,4 +936,4 @@ async def _get_project_info_core(
             ),
         )
 
-    raise ValueError(f"未知 action: {action}")
+    raise UserInputError(f"未知 action: {action}")

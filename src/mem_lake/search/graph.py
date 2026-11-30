@@ -20,6 +20,7 @@ from typing import Any, Iterable
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from mem_lake.errors import UserInputError
 from mem_lake.knowledge.graph_store import GraphStore
 from mem_lake.knowledge.models import KnowledgeNode
 from mem_lake.knowledge.schema import MAX_TRAVERSAL_DEPTH
@@ -268,7 +269,7 @@ class GraphSearcher:
             )
         ).scalar_one_or_none()
         if req_row is None:
-            raise ValueError(f"需求节点不存在或已删除: {requirement_id}")
+            raise UserInputError(f"需求节点不存在或已删除: {requirement_id}")
         if req_row.status != "approved" or req_row.is_deleted:
             return {
                 "requirement": None,

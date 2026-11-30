@@ -44,6 +44,11 @@ _EDGE_PROP_KEY_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 # 允许覆盖会静默替换端点参数（from_id/to_id），必须拒绝。
 _RESERVED_EDGE_PROP_KEYS = frozenset({"from_id", "to_id"})
 
+# 变长遍历的结果行上限：防止稠密图+深度 5 组合爆炸（截断由调用方按需提示）。
+MAX_NEIGHBOR_ROWS = 1000
+# 单条 AGE Cypher 的事务级超时（毫秒）；不影响普通 SQL。
+GRAPH_STATEMENT_TIMEOUT_MS = 60_000
+
 logger = logging.getLogger("mem_lake.knowledge.age_store")
 
 
@@ -88,6 +93,10 @@ class AGEGraphStore(GraphStore):
         - EXECUTE 的 agtype map 用随机 dollar-quote 标签包裹，避免内容碰撞
         """
         await self._ensure_age_session(session)
+        # 图查询事务级超时：避免畸形/高连接度遍历长期占用连接。
+        await session.execute(
+            text(f"SET LOCAL statement_timeout = {GRAPH_STATEMENT_TIMEOUT_MS}")
+        )
         dollar_cypher = f"$age$ {cypher_stmt} $age$"
         # graph_name 从 config 读取（非用户输入），安全嵌入为字面量
         graph_literal = f"'{self._graph_name}'"
@@ -346,7 +355,7 @@ class AGEGraphStore(GraphStore):
                 cypher = (
                     f"MATCH (n {{id: $node_id}})-[r]-(m) "
                     f"WHERE type(r) = '{edge_type}' "
-                    f"RETURN DISTINCT m"
+                    f"RETURN DISTINCT m LIMIT {MAX_NEIGHBOR_ROWS}"
                 )
                 rows = await self._exec_node_cypher(session, node_id, cypher)
                 # members 为 agtype 节点 dict
@@ -355,7 +364,7 @@ class AGEGraphStore(GraphStore):
                 # depth>1：AGE v1.7.0 不支持 ALL() 谓词，取路径后在 Python 端过滤
                 cypher = (
                     f"MATCH (n {{id: $node_id}})-[r*1..{depth}]-(m) "
-                    f"RETURN {{node: m, edges: r}} AS result"
+                    f"RETURN {{node: m, edges: r}} AS result LIMIT {MAX_NEIGHBOR_ROWS}"
                 )
                 rows = await self._exec_node_cypher(session, node_id, cypher)
                 result: list[dict[str, Any]] = []
@@ -376,7 +385,7 @@ class AGEGraphStore(GraphStore):
         # 无 edge_type 过滤：变长模式直接返回
         cypher = (
             f"MATCH (n {{id: $node_id}})-[*1..{depth}]-(m) "
-            f"RETURN DISTINCT m"
+            f"RETURN DISTINCT m LIMIT {MAX_NEIGHBOR_ROWS}"
         )
         rows = await self._exec_node_cypher(session, node_id, cypher)
         # members 为 agtype 节点 dict
@@ -401,7 +410,7 @@ class AGEGraphStore(GraphStore):
         depth = min(max(depth, 1), MAX_TRAVERSAL_DEPTH)
         cypher = (
             f"MATCH (n {{id: $node_id}})-[r*1..{depth}]-(m) "
-            f"RETURN {{node: m, edges: r}} AS result"
+            f"RETURN {{node: m, edges: r}} AS result LIMIT {MAX_NEIGHBOR_ROWS}"
         )
         rows = await self._exec_node_cypher(session, node_id, cypher)
         seen: dict[str, dict[str, Any]] = {}

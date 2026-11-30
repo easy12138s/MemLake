@@ -20,7 +20,7 @@ from typing import Any
 
 from mem_lake.config import get_settings
 from mem_lake.db.session import AsyncSessionLocal
-from mem_lake.embedding.client import EmbeddingClient, EmbeddingError
+from mem_lake.embedding.client import EmbeddingClient
 from mem_lake.knowledge.graph_store import GraphStore
 from mem_lake.observability.metrics import (
     RERANK_FALLBACK,
@@ -36,6 +36,31 @@ def _observe_engine(engine: str, seconds: float) -> None:
     """引擎耗时同时记入 engine 直方图（监控页消费）与 A5 phase 直方图（拆解用）。"""
     SEARCH_ENGINE_DURATION.labels(engine=engine).observe(seconds)
     SEARCH_PHASE_DURATION.labels(phase=engine).observe(seconds)
+
+
+def _unwrap_engine_result(
+    value: object,
+    name: str,
+    degraded: dict[str, str],
+) -> list["SearchResult"]:
+    """解包 gather(return_exceptions=True) 的单引擎结果并记录降级。
+
+    出参只保留异常类型名：异常消息可能包含 DSN/SQL/内部路径，不能透给 Agent。
+    详细堆栈只写服务端日志。
+    """
+    if isinstance(value, BaseException):
+        degraded[name] = type(value).__name__
+        logger.warning(
+            "检索引擎 %s 失败，已降级: %s",
+            name,
+            type(value).__name__,
+            exc_info=value,
+        )
+        return []
+    if isinstance(value, list):
+        return value
+    degraded[name] = f"unexpected:{type(value).__name__}"
+    return []
 
 
 @dataclass
@@ -139,9 +164,14 @@ async def _apply_rerank(
         t_rerank = time.time()
         scores = await embedding_client.rerank(query, texts)
         SEARCH_PHASE_DURATION.labels(phase="rerank").observe(time.time() - t_rerank)
-    except EmbeddingError:
+    except Exception as exc:  # noqa: BLE001 - 可选精排失败必须回退，不阻断检索
         RERANK_FALLBACK.inc()
-        logger.warning("rerank 精排不可用，回退 RRF 原序", exc_info=True)
+        logger.warning(
+            "rerank 精排不可用，回退 RRF 原序: %s: %s",
+            type(exc).__name__,
+            exc,
+            exc_info=True,
+        )
         return fused[:top_n]
 
     order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
@@ -298,20 +328,32 @@ async def hybrid_search(
         _observe_engine("graph", time.time() - t)
         return result
 
-    # 并行执行 embed 与三引擎检索，总延迟 ≈ max(embed, 三引擎延迟)
-    (
-        vector_results,
-        _,
-        fulltext_results,
-        graph_results,
-        fulltext_tsquery,
-    ) = await asyncio.gather(
+    # 并行执行 embed 与三引擎检索，总延迟 ≈ max(embed, 三引擎延迟)。
+    # 任一引擎失败时降级为“其余引擎结果 + degraded 标记”，避免 embedding/
+    # 图服务故障拖垮整个读路径。
+    raw_results = await asyncio.gather(
         _vector_task(),
         query_vector_task,
         _fulltext_task(),
         _graph_task(),
         _fulltext_tsquery_task(),
+        return_exceptions=True,
     )
+    vector_raw, embed_raw, fulltext_raw, graph_raw, tsquery_raw = raw_results
+    degraded: dict[str, str] = {}
+
+    vector_results = _unwrap_engine_result(vector_raw, "vector", degraded)
+    _unwrap_engine_result(embed_raw, "embed", degraded)
+    fulltext_results = _unwrap_engine_result(fulltext_raw, "fulltext", degraded)
+    graph_results = _unwrap_engine_result(graph_raw, "graph", degraded)
+    fulltext_tsquery = tsquery_raw if isinstance(tsquery_raw, str) else ""
+    if not isinstance(tsquery_raw, str) and isinstance(tsquery_raw, BaseException):
+        degraded["fulltext_tsquery"] = type(tsquery_raw).__name__
+        logger.warning(
+            "全文 tsquery 解析失败，已降级: %s",
+            type(tsquery_raw).__name__,
+            exc_info=tsquery_raw,
+        )
 
     # 向量与全文 RRF 融合。融合不按 candidate_n 截断而取全量（上界=2×top_k）——
     # candidates_total 需为「过滤后未截断」的真实候选数，截断池会让计数随 top_n 变化。
@@ -343,4 +385,6 @@ async def hybrid_search(
         "fulltext": fulltext_results,
         "graph": graph_results,
         "fulltext_tsquery": fulltext_tsquery,
+        # 空 dict 表示全部引擎正常；非空时调用方应标记 degraded 并谨慎解释结果。
+        "degraded": degraded,
     }

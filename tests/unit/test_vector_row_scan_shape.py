@@ -7,6 +7,8 @@
 「聚合前置回退」在任何环境可测。
 """
 
+import uuid
+
 from sqlalchemy.dialects import postgresql
 
 from mem_lake.search.vector import build_hits_statement
@@ -24,6 +26,28 @@ def test_hits_statement_is_pure_row_scan_shape():
     assert "ORDER BY" in sql, "缺 ORDER BY 距离表达式，索引不会被选用"
     assert "LIMIT" in sql, "缺 LIMIT，索引有序扫截断失效"
     assert "<#>" in sql, "缺内积距离算子（max_inner_product 未正确编译）"
+
+
+async def test_under_returned_window_falls_back_to_exact():
+    """HNSW 可能少返回行；不足 top_k 时必须走 exact，不能静默返回空结果。"""
+    from mem_lake.search.vector import VectorSearcher
+
+    class _Session:
+        async def scalar(self, *_args, **_kwargs):
+            return 1
+
+    async def fake_probe(_session, _query_vector, _row_limit, _filters, _top_k):
+        return [(uuid.uuid4(), 0.1)], {}, []
+
+    async def fake_exact(_session, _query_vector, _top_k, _filters):
+        return ["exact"]
+
+    searcher = VectorSearcher(None)
+    searcher._probe = fake_probe  # type: ignore[method-assign]
+    searcher._exact_results = fake_exact  # type: ignore[method-assign]
+
+    result = await searcher._run_query(_Session(), [0.0] * 1024, 5, None)
+    assert result == ["exact"]
 
 
 async def test_exact_fallback_increments_probe_metric():

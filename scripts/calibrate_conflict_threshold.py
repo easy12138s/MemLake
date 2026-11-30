@@ -342,15 +342,21 @@ def load_nodes(database_url: str, project_id: str | None, limit: int) -> list[di
     """从库加载 approved 节点（id/type/title/content/properties/向量文本）。"""
     import psycopg
 
-    where = "status = 'approved' AND is_deleted = false"
+    where = "kn.status = 'approved' AND kn.is_deleted = false"
     params: list[Any] = []
     if project_id:
-        where += " AND project_id = %s"
+        where += " AND kn.project_id = %s"
         params.append(project_id)
 
+    # 0003 迁移已删除 knowledge_node.content_vector；当前向量在 node_embedding
+    # 按 facet 存储。校准使用 content facet（title+content），与冲突检测的
+    # 正文语义对齐；不再查询已不存在的列。
     sql = (
-        "SELECT id, type, title, content, properties::text, content_vector::text "
-        "FROM knowledge_node WHERE " + where + " LIMIT %s"
+        "SELECT kn.id, kn.type, kn.title, kn.content, kn.properties::text, "
+        "ne.content_vector::text "
+        "FROM knowledge_node kn "
+        "JOIN node_embedding ne ON ne.node_id = kn.id AND ne.facet = 'content' "
+        f"WHERE {where} LIMIT %s"
     )
     params.append(limit)
 

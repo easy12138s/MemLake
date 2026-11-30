@@ -91,6 +91,27 @@ class EmbeddingClient:
         finally:
             EMBEDDING_DURATION.labels(op="embed").observe(time.time() - t)
 
+    @staticmethod
+    def _json_object(resp: httpx.Response) -> dict[str, Any]:
+        """解析 JSON 响应；非 JSON/非对象统一转 EmbeddingError。
+
+        代理返回 HTML、服务端 200 但内容损坏时，不能让 ValueError 逃逸到
+        检索主路径（否则可选 rerank 也会拖垮整个搜索）。
+        """
+        try:
+            data = resp.json()
+        except (ValueError, TypeError) as exc:
+            raise EmbeddingError(
+                f"Embedding 服务返回非 JSON 响应: status={resp.status_code}",
+                retryable=False,
+            ) from exc
+        if not isinstance(data, dict):
+            raise EmbeddingError(
+                f"Embedding 服务响应不是 JSON 对象: {type(data).__name__}",
+                retryable=False,
+            )
+        return cast(dict[str, Any], data)
+
     async def _embed_chunk(
         self,
         texts: list[str],
@@ -126,7 +147,7 @@ class EmbeddingClient:
                 ) from exc
 
             if resp.status_code == 200:
-                data = resp.json()
+                data = self._json_object(resp)
                 dim = data.get("dimension")
                 if dim != self._dimension:
                     raise EmbeddingError(
@@ -185,12 +206,11 @@ class EmbeddingClient:
                 f"Embedding 健康检查非 200: status={resp.status_code} body={resp.text}"
             )
 
-        data = resp.json()
+        data = self._json_object(resp)
         if data.get("status") != "ok":
             raise EmbeddingError(f"Embedding 服务状态异常: {data}")
 
-        # resp.json() 返回类型被 mypy 视为 Any，cast 收敛为声明的响应 dict 类型
-        return cast(dict[str, Any], data)
+        return data
 
     async def has_rerank(self) -> bool:
         """查询服务端是否已加载 rerank 模型。
@@ -224,7 +244,7 @@ class EmbeddingClient:
                 f"Rerank 返回非 200: status={resp.status_code} body={resp.text}"
             )
 
-        data = resp.json()
+        data = self._json_object(resp)
         scores = data.get("scores")
         order = data.get("order")
         if not isinstance(scores, list) or not isinstance(order, list):

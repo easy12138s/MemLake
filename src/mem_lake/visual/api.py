@@ -272,6 +272,9 @@ async def graph_tree(request: Request) -> JSONResponse:
                 {"source": src, "target": dst, "edge_type": edge["edge_type"]}
             )
             other = dst if src in req_id_strs else src
+            # 需求-需求边：对端仍是需求，不能当资产子行重复渲染。
+            if other in req_id_strs:
+                continue
             try:
                 asset_ids.add(uuid.UUID(other))
             except ValueError:

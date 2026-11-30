@@ -167,32 +167,33 @@ class VectorSearcher:
             raise ValueError(f"top_k 必须 >= 0: {top_k}")
         if top_k == 0:
             return []
-        # 穷尽判据用 count 而非索引可达行数（HNSW 增量插入会碎片化）
-        scan_total = await session.scalar(
-            select(func.count())
-            .select_from(NodeEmbedding)
+        # 空表短路：不做全表 count（count(*) 无法用 HNSW，是每次检索的 O(N) 成本）。
+        has_any = await session.scalar(
+            select(NodeEmbedding.id)
             .where(NodeEmbedding.content_vector.isnot(None))
+            .limit(1)
         )
-        if scan_total == 0:
+        if has_any is None:
             return []
 
-        row_limit = min(top_k * _ROW_SCAN_FACTOR, _ROW_SCAN_CAP, scan_total)
+        row_limit = min(top_k * _ROW_SCAN_FACTOR, _ROW_SCAN_CAP)
         for probe in (0, 1):
             rows, best, nodes = await self._probe(
                 session, query_vector, row_limit, filters, top_k
             )
-            # 收敛：候选已足，或行扫到表尾（count 口径，索引健康或小表均已全枚举）
-            if len(nodes) >= top_k or len(rows) >= scan_total:
+            if len(nodes) >= top_k:
                 VECTOR_PROBE_PATH.labels(path="window").inc()
                 # 余弦 ∈[-1,1]，负值截断为 0（兼容 0~1 语义）；降序取 top_k
                 return self._to_search_results(
                     sorted(nodes, key=lambda n: best[n.id], reverse=True)[:top_k], best
                 )
+            # 不把 len(rows) < row_limit 当作“已到表尾”：HNSW 碎片化/删除后
+            # 可能少返回行，静默收敛会漏召回。候选不足 top_k 时交给下一档
+            # 扩窗，最终由 exact 兜底（小表时 exact 成本可忽略）。
             if probe == 0:
-                # 分诊：窗口已覆盖全表，或首档零信号（过滤域稀疏，加档收益趋零）→ 兜底
-                if row_limit >= scan_total or not nodes:
+                if not rows:
                     break
-                row_limit = min(row_limit * _ROW_SCAN_STEP, scan_total)
+                row_limit = min(row_limit * _ROW_SCAN_STEP, _ROW_SCAN_CAP * 4)
 
         return await self._exact_results(session, query_vector, top_k, filters)
 
@@ -240,7 +241,7 @@ class VectorSearcher:
             len(nodes),
             top_k,
         )
-        return rows, best, nodes
+        return list(rows), best, nodes
 
     async def _exact_results(
         self,
