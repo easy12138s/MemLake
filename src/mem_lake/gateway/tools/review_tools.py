@@ -49,6 +49,7 @@ from mem_lake.approval.service import (
     review_reject as approval_review_reject,
 )
 from mem_lake.config import get_settings
+from mem_lake.errors import UserInputError
 from mem_lake.gateway.dependencies import (
     get_current_key_id,
     get_current_role,
@@ -56,8 +57,8 @@ from mem_lake.gateway.dependencies import (
     transactional_session,
 )
 from mem_lake.gateway.tools._shared import (
+    NON_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS,
     READ_TOOL_ANNOTATIONS,
-    WRITE_TOOL_ANNOTATIONS,
     ApprovalResultOutput,
     _safe_enqueue_embed,
     ensure_utc,
@@ -253,16 +254,20 @@ async def _review_submission_core(
     单批失败以 error 记录，不阻断其余批次。
     """
     if action not in {"auto", "approve", "reject"}:
-        raise ValueError(f"非法 action: {action}，合法值: auto/approve/reject")
+        raise UserInputError(f"非法 action: {action}，合法值: auto/approve/reject")
     if action == "reject" and (not review_comment or not review_comment.strip()):
-        raise ValueError("action=reject 时 review_comment 不能为空")
+        raise UserInputError("action=reject 时 review_comment 不能为空")
+    limit = max(1, min(int(limit), 200))
 
     after_submitted_at = None
     if after_batch_id is not None:
         async with readonly_session() as session:
             ref_batch = await session.get(ApprovalBatch, after_batch_id)
-        if ref_batch is not None:
-            after_submitted_at = ref_batch.submitted_at
+        if ref_batch is None or ref_batch.submission_id != submission_id:
+            raise UserInputError(
+                f"after_batch_id 不存在或不属于该 submission: {after_batch_id}"
+            )
+        after_submitted_at = ref_batch.submitted_at
 
     async with readonly_session() as session:
         batches = await list_pending_batches(
@@ -390,6 +395,8 @@ def register_review_tools(mcp: FastMCP) -> None:
         is_timeout=true 表示已超期（>30 天，APPROVAL_TIMEOUT_DAYS 可配）。
         """
         try:
+            limit = max(1, min(int(limit), 200))
+            offset = max(0, int(offset))
             async with readonly_session() as session:
                 batches = await list_pending_batches(
                     session,
@@ -419,7 +426,7 @@ def register_review_tools(mcp: FastMCP) -> None:
         except Exception as e:
             raise to_tool_error(e) from e
 
-    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
+    @mcp.tool(annotations=NON_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS)
     async def review_approve(
         batch_id: uuid.UUID = Field(description="审批批次 ID"),
         review_comment: str | None = Field(
@@ -472,7 +479,7 @@ def register_review_tools(mcp: FastMCP) -> None:
         ) as e:
             raise to_tool_error(e) from e
 
-    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
+    @mcp.tool(annotations=NON_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS)
     async def review_reject(
         batch_id: uuid.UUID = Field(description="审批批次 ID"),
         review_comment: str = Field(description="拒绝原因（必填）"),
@@ -502,7 +509,7 @@ def register_review_tools(mcp: FastMCP) -> None:
         except (BatchNotFoundError, BatchStatusError) as e:
             raise to_tool_error(e) from e
 
-    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
+    @mcp.tool(annotations=NON_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS)
     async def review_auto_process(
         batch_id: uuid.UUID = Field(description="审批批次 ID"),
     ) -> AutoProcessOutput:
@@ -568,7 +575,7 @@ def register_review_tools(mcp: FastMCP) -> None:
         ) as e:
             raise to_tool_error(e) from e
 
-    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)  # type: ignore[untyped-decorator]
+    @mcp.tool(annotations=NON_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS)  # type: ignore[untyped-decorator]
     async def review_submission(
         submission_id: uuid.UUID = Field(description="批量提交分组 ID"),
         action: Literal["auto", "approve", "reject"] = Field(
@@ -627,6 +634,8 @@ def register_review_tools(mcp: FastMCP) -> None:
             role = get_current_role()
             key_id = get_current_key_id()
             submitted_by = None if role == "admin" else key_id
+            limit = max(1, min(int(limit), 200))
+            offset = max(0, int(offset))
             async with readonly_session() as session:
                 batches = await list_batches_by_submission(
                     session,

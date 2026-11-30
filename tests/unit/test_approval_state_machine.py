@@ -446,25 +446,27 @@ class TestValidateItemPayload:
         }
         _validate_item_payload(item, 0)  # 不抛即通过
 
-    def test_edge_update_no_strict_validation(self):
-        """edge+update 提交时不强校验。"""
+    def test_edge_update_rejected(self):
+        """edge+update 执行器未实现，提交时必须拒绝。"""
         item = {
             "item_type": "edge",
             "action": "update",
             "entity_type": "implements",
             "payload": {},
         }
-        _validate_item_payload(item, 0)  # 不抛即通过
+        with pytest.raises(PayloadValidationError, match="edge\\+update"):
+            _validate_item_payload(item, 0)
 
-    def test_delete_action_no_strict_validation(self):
-        """delete action 提交时不强校验。"""
+    def test_delete_action_rejected(self):
+        """delete action 执行器未实现，提交时必须拒绝。"""
         item = {
             "item_type": "node",
             "action": "delete",
             "entity_type": "Requirement",
             "payload": {},
         }
-        _validate_item_payload(item, 0)  # 不抛即通过
+        with pytest.raises(PayloadValidationError, match="delete"):
+            _validate_item_payload(item, 0)
 
     def test_error_message_contains_index(self):
         """错误消息含 item 索引，便于定位批量提交中的具体项。"""

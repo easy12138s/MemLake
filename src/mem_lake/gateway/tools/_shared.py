@@ -27,6 +27,7 @@ from mem_lake.approval.service import (
     submit_batch_with_mode,
 )
 from mem_lake.config import get_settings
+from mem_lake.errors import UserInputError
 from mem_lake.gateway.dependencies import (
     get_current_key_id,
     get_current_lax_mode,
@@ -80,6 +81,22 @@ WRITE_TOOL_ANNOTATIONS = ToolAnnotations(
     read_only_hint=False,
     destructive_hint=False,
     idempotent_hint=True,
+    open_world_hint=False,
+)
+
+# 不可安全自动重试的写工具（创建 Key/画像、轮换、审批决策等）。
+NON_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+    open_world_hint=False,
+)
+
+# 可能撤销/覆盖/删除资源的写工具。
+DESTRUCTIVE_WRITE_TOOL_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=True,
+    idempotent_hint=False,
     open_world_hint=False,
 )
 
@@ -246,10 +263,25 @@ def to_tool_error(exc: Exception) -> ToolError:
         return ToolError(f"节点不存在: {exc}")
     if isinstance(exc, VersionConflictError):
         return ToolError(f"版本冲突: {exc}")
+    if isinstance(exc, UserInputError):
+        # 仅领域输入错误透出可操作文案；普通 ValueError 可能来自第三方库，
+        # 其消息（DSN/SQL/路径）不能进入 Agent 可见输出。
+        return ToolError(str(exc))
 
     # 未识别的异常，记录详细日志后返回通用错误信息（不暴露内部细节给 Agent）
     logger.exception("未处理的工具调用异常")
     return ToolError(f"工具调用失败: {type(exc).__name__}")
+
+
+def is_vector_degraded(degraded: dict[str, str] | None) -> bool:
+    """仅当向量/embedding 引擎降级时返回 True。
+
+    冲突检测的“全文命中是否可信”只取决于向量语义是否可用；graph/tsquery
+    等非向量引擎故障不应连带丢弃全文候选，否则会静默漏报冲突。
+    """
+    if not degraded:
+        return False
+    return "vector" in degraded or "embed" in degraded
 
 
 # ============================================================================
@@ -476,15 +508,15 @@ def resolve_search_scope_fallback(
         return project_id, system_id
 
     if role == "admin":
-        raise ValueError("project_id 与 system_id 至少提供一个")
+        raise UserInputError("project_id 与 system_id 至少提供一个")
 
     if not system_scope:
-        raise ValueError(
+        raise UserInputError(
             "当前 Access Key 未绑定任何 system，请显式传入 system_id（或 project_id）"
         )
     if len(system_scope) == 1:
         return project_id, uuid.UUID(system_scope[0])
-    raise ValueError(
+    raise UserInputError(
         f"当前 Access Key 绑定多个 system（{len(system_scope)} 个），"
         f"请显式传入 system_id 二选一；候选: {sorted(system_scope)}"
     )
@@ -532,6 +564,8 @@ async def _safe_enqueue_embed(
     跳过）。入队失败（如 DB 短暂不可用）只记录告警，不阻断结果返回——已生效，向量
     缺失由后续 reindex 兜底。
     """
+    if not get_settings().EMBED_ON_WRITE_ENABLED:
+        return
     # 惰性导入避免与 background_tasks 的循环依赖
     from mem_lake.gateway.background_tasks import start_embed_nodes_task
 

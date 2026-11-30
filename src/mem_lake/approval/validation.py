@@ -12,6 +12,7 @@ from typing import Any
 from mem_lake.knowledge.schema import (
     SchemaValidationError,
     validate_attribution,
+    validate_edge_properties,
     validate_edge_type,
     validate_node,
 )
@@ -50,6 +51,17 @@ def _validate_item_payload(item: dict[str, Any], idx: int) -> None:
 
     if not isinstance(payload, dict):
         raise PayloadValidationError(f"item[{idx}] payload 必须为 dict")
+
+    # 执行器当前只实现 node+create / node+update / edge+create。
+    # 未实现的 action 必须在提交时拒绝，避免“批次 approved 但什么都没发生”。
+    if action == "delete":
+        raise PayloadValidationError(
+            f"item[{idx}] 暂不支持 delete action；如需软删除请另行实现并补充执行器"
+        )
+    if item_type == "edge" and action == "update":
+        raise PayloadValidationError(
+            f"item[{idx}] 暂不支持 edge+update；如需改边请删除后重建"
+        )
 
     if item_type == "node" and action == "create":
         # node + create：校验节点类型、必填字段与必填顶层字段。
@@ -93,6 +105,28 @@ def _validate_item_payload(item: dict[str, Any], idx: int) -> None:
             raise PayloadValidationError(
                 f"item[{idx}] edge+create payload 缺 from_ref/to_ref"
             )
+        try:
+            validate_edge_properties(payload.get("properties"))
+        except SchemaValidationError as e:
+            raise PayloadValidationError(
+                f"item[{idx}] edge+create 属性校验失败: {e}"
+            ) from e
+        from_ref = str(payload.get("from_ref"))
+        to_ref = str(payload.get("to_ref"))
+        if from_ref == to_ref:
+            raise PayloadValidationError(
+                f"item[{idx}] edge+create 不允许自环: {from_ref}"
+            )
+        try:
+            import uuid as _uuid
+
+            if _uuid.UUID(from_ref) == _uuid.UUID(to_ref):
+                raise PayloadValidationError(
+                    f"item[{idx}] edge+create 不允许自环: {from_ref}"
+                )
+        except ValueError:
+            # 非 UUID 的批次内 ref：字符串相同已在上方拦截。
+            pass
 
     elif item_type == "node" and action == "update":
         if not payload.get("node_id"):
@@ -136,4 +170,4 @@ def _validate_item_payload(item: dict[str, Any], idx: int) -> None:
                 f"item[{idx}] properties_patch 必须为对象"
             )
 
-    # node + update / edge + update / delete：提交时不强校验，留待审批通过时校验
+    # node + update：提交时做强校验；edge+update / delete 已在函数入口拒绝。

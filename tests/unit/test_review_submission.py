@@ -81,6 +81,43 @@ async def test_review_submission_auto_processes_each_batch(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_review_submission_rejects_cursor_from_other_submission(monkeypatch):
+    """after_batch_id 必须属于目标 submission，否则 keyset 游标会跨批跳页。"""
+    from mem_lake.errors import UserInputError
+
+    other_submission = uuid.uuid4()
+
+    @asynccontextmanager
+    async def fake_session():
+        yield SimpleNamespace(
+            get=lambda *_args, **_kwargs: _async_value(
+                SimpleNamespace(
+                    submission_id=other_submission,
+                    submitted_at=SimpleNamespace(),
+                )
+            )
+        )
+
+    async def _async_value(value):
+        return value
+
+    monkeypatch.setattr(review_tools, "readonly_session", fake_session)
+
+    with pytest.raises(UserInputError, match="after_batch_id"):
+        await _review_submission_core(
+            submission_id=uuid.uuid4(),
+            action="approve",
+            review_comment=None,
+            batch_ids=None,
+            reviewed_by="ak_admin",
+            graph_store=object(),
+            embedding_client=object(),
+            vector_searcher=object(),
+            after_batch_id=uuid.uuid4(),
+        )
+
+
 async def test_review_submission_reject_requires_comment(monkeypatch):
     with pytest.raises(ValueError, match="review_comment"):
         await _review_submission_core(

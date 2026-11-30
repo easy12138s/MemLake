@@ -80,6 +80,7 @@ async def review_approve(
     vector_searcher: VectorSearcher,
     review_comment: str | None = None,
     conflict_query_vectors: list[list[float]] | None = None,
+    precomputed_checked_updates: int | None = None,
 ) -> ApprovalBatch:
     """审批通过：原子写入 knowledge_node 表与 AGE 图，生成 conflict_hint。
 
@@ -220,8 +221,13 @@ async def review_approve(
         )
         for item in batch.items
     )
-    merged_conflict_hint["conflict_checked"] = not has_content_update
-    merged_conflict_hint["checked_updates"] = 0
+    if precomputed_checked_updates is not None:
+        # auto_process_batch 已检测过 update 冲突；不要用空结果覆盖。
+        merged_conflict_hint["conflict_checked"] = True
+        merged_conflict_hint["checked_updates"] = precomputed_checked_updates
+    else:
+        merged_conflict_hint["conflict_checked"] = not has_content_update
+        merged_conflict_hint["checked_updates"] = 0
     batch.conflict_hint = merged_conflict_hint
 
     # 4. 更新批次状态

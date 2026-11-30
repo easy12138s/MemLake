@@ -196,7 +196,8 @@ async def auto_process_batch(
         checkable: list[tuple[Any, Any, str, str, dict[str, Any]]] = []
         query_texts: list[str] = []
         for item in update_items:
-            node = node_map.get(_to_uuid(item.payload.get("node_id")))
+            node_id = _to_uuid(item.payload.get("node_id"))
+            node = node_map.get(node_id) if node_id is not None else None
             if node is None:
                 continue
             title, content, properties = _prospective_update(item.payload, node)
@@ -244,6 +245,7 @@ async def auto_process_batch(
             # 复用本函数 step2 已批量 embed 的冲突查询向量，消除 review_approve
             # 内部重复 embed
             conflict_query_vectors=conflict_query_vectors,
+            precomputed_checked_updates=checked_updates,
         )
         # 新建节点 id 取自审批后 batch.items 中 node+create 项的 target_id
         created_node_ids = collect_created_node_ids(approved_batch)

@@ -27,12 +27,17 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mem_lake.approval.validation import PayloadValidationError
+from mem_lake.audit.service import write_audit_log
 from mem_lake.auth.models import AccessKey
 from mem_lake.auth.service import (
     create_access_key as svc_create_access_key,
 )
 from mem_lake.auth.service import (
     list_access_keys as svc_list_access_keys,
+)
+from mem_lake.auth.service import (
+    remove_access_key_systems,
+    update_access_key_systems,
 )
 from mem_lake.auth.service import (
     revoke_access_key as svc_revoke_access_key,
@@ -46,10 +51,8 @@ from mem_lake.auth.service import (
 from mem_lake.auth.service import (
     update_access_key_scope as svc_update_access_key_scope,
 )
-from mem_lake.auth.service import (
-    update_access_key_systems,
-)
 from mem_lake.config import get_settings
+from mem_lake.errors import UserInputError
 from mem_lake.gateway.background_tasks import (
     find_running_task,
     get_task_record,
@@ -61,8 +64,12 @@ from mem_lake.gateway.dependencies import (
     validate_project_access,
 )
 from mem_lake.gateway.tools._shared import (
+    DESTRUCTIVE_WRITE_TOOL_ANNOTATIONS,
+    NON_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS,
+    READ_TOOL_ANNOTATIONS,
     WRITE_TOOL_ANNOTATIONS,
     StrictInputModel,
+    _safe_enqueue_embed,
     ensure_utc,
     get_lifespan_context,
     to_tool_error,
@@ -72,7 +79,9 @@ from mem_lake.knowledge.repository import (
     add_system_projects,
     create_node,
     create_system,
+    delete_node_embeddings,
     get_system,
+    get_system_project_ids,
     get_system_projects_map,
     list_project_ids_with_profile,
     list_systems,
@@ -100,6 +109,9 @@ class AccessKeyOutput(BaseModel):
     )
     owner: str | None = Field(default=None, description="使用人/归属人")
     project_scope: list[str] = Field(description="项目范围（项目 ID 字符串列表）")
+    system_scope: list[str] = Field(
+        default_factory=list, description="system 范围（system ID 字符串列表）"
+    )
     status: str = Field(description="状态：active/revoked")
     lax_mode: bool = Field(
         description="审核模式：false=严格(需审批) true=宽松(免审批直接入库)"
@@ -286,7 +298,7 @@ def _normalize_uuid_list(
         except (ValueError, AttributeError):
             continue
     if items and not result:
-        raise ValueError("key_id 列表全部为非法 UUID（请输入合法 UUID 列表）")
+        raise UserInputError("key_id 列表全部为非法 UUID（请输入合法 UUID 列表）")
     return result
 
 
@@ -303,7 +315,9 @@ class ReindexStatusOutput(BaseModel):
     """get_reindex_status 工具出参。"""
 
     task_id: uuid.UUID = Field(description="任务 ID")
-    project_id: uuid.UUID = Field(description="项目 ID")
+    project_id: uuid.UUID | None = Field(
+        default=None, description="项目 ID（审批补向量的节点级任务可为 null）"
+    )
     status: str = Field(description="任务状态：pending/running/done/failed")
     total: int | None = Field(default=None, description="总量（已开始执行后为节点总数）")
     processed: int = Field(default=0, description="已处理节点数")
@@ -323,11 +337,15 @@ class ManageSystemOutput(BaseModel):
     """manage_system 工具出参。"""
 
     action: str = Field(
-        description="操作类型：create/list/set_projects/add_projects/remove_projects/bind_keys"
+        description=(
+            "操作类型：create/list/set_projects/add_projects/remove_projects/"
+            "bind_keys/unbind_keys"
+        )
     )
     system_id: str | None = Field(default=None, description="system 域 ID")
     name: str | None = Field(default=None, description="系统域名（create 时）")
     description: str | None = Field(default=None, description="系统域描述（create 时）")
+    code: str | None = Field(default=None, description="系统前缀编码（create 时）")
     project_count: int | None = Field(
         default=None, description="归属项目数（set_projects 重置后总数 / list 时）"
     )
@@ -344,7 +362,7 @@ class ManageSystemOutput(BaseModel):
 def register_manage_tools(mcp: FastMCP) -> None:
     """注册管理类工具到 FastMCP 实例。"""
 
-    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
+    @mcp.tool(annotations=NON_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS)
     async def create_access_key(
         role: str = Field(description="角色：admin/pm/dev"),
         project_scope: list[uuid.UUID] | None = Field(
@@ -382,7 +400,7 @@ def register_manage_tools(mcp: FastMCP) -> None:
             key_id_actor = get_current_key_id()
             async with transactional_session() as session:
                 if project_scope is None:
-                    raise ValueError(
+                    raise UserInputError(
                         "create_access_key 必须指定 project_scope（admin 为空列表）"
                     )
                 await _assert_projects_have_profile(session, list(project_scope or []))
@@ -413,7 +431,7 @@ def register_manage_tools(mcp: FastMCP) -> None:
         except Exception as e:
             raise to_tool_error(e) from e
 
-    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
+    @mcp.tool(annotations=DESTRUCTIVE_WRITE_TOOL_ANNOTATIONS)
     async def revoke_access_key(
         key_id: uuid.UUID = Field(description="要吊销的 Access Key ID"),
     ) -> RevokeAccessKeyOutput:
@@ -431,7 +449,7 @@ def register_manage_tools(mcp: FastMCP) -> None:
         except Exception as e:
             raise to_tool_error(e) from e
 
-    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
+    @mcp.tool(annotations=READ_TOOL_ANNOTATIONS)
     async def list_access_keys(
         role: str | None = Field(default=None, description="按角色过滤：admin/pm/dev"),
         status_filter: str | None = Field(
@@ -451,7 +469,7 @@ def register_manage_tools(mcp: FastMCP) -> None:
         except Exception as e:
             raise to_tool_error(e) from e
 
-    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
+    @mcp.tool(annotations=DESTRUCTIVE_WRITE_TOOL_ANNOTATIONS)
     async def update_access_key_scope(
         project_scope: list[uuid.UUID] | None = Field(
             default=None,
@@ -483,7 +501,7 @@ def register_manage_tools(mcp: FastMCP) -> None:
             key_id_actor = get_current_key_id()
             async with transactional_session() as session:
                 if project_scope is None:
-                    raise ValueError(
+                    raise UserInputError(
                         "update_access_key_scope 必须指定 project_scope（新的项目范围）"
                     )
                 await _assert_projects_have_profile(session, list(project_scope))
@@ -499,7 +517,7 @@ def register_manage_tools(mcp: FastMCP) -> None:
         except Exception as e:
             raise to_tool_error(e) from e
 
-    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
+    @mcp.tool(annotations=DESTRUCTIVE_WRITE_TOOL_ANNOTATIONS)
     async def rotate_access_key(
         key_id: uuid.UUID = Field(description="要轮换的 Access Key ID"),
     ) -> CreateAccessKeyOutput:
@@ -529,7 +547,7 @@ def register_manage_tools(mcp: FastMCP) -> None:
         except Exception as e:
             raise to_tool_error(e) from e
 
-    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
+    @mcp.tool(annotations=DESTRUCTIVE_WRITE_TOOL_ANNOTATIONS)
     async def set_access_key_mode(
         lax_mode: bool = Field(
             description="新的审核模式：true=宽松(免审批直接入库) false=严格"
@@ -569,16 +587,21 @@ def register_manage_tools(mcp: FastMCP) -> None:
         except Exception as e:
             raise to_tool_error(e) from e
 
-    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
+    @mcp.tool(annotations=DESTRUCTIVE_WRITE_TOOL_ANNOTATIONS)
     async def manage_system(
         action: Literal[
-            "create", "list", "set_projects", "add_projects", "remove_projects", "bind_keys"
+            "create", "list", "set_projects", "add_projects", "remove_projects",
+            "bind_keys", "unbind_keys",
         ] = Field(description="操作类型"),
         name: str | None = Field(
             default=None, description="create 时指定的系统域名（唯一）"
         ),
         description: str | None = Field(
             default=None, description="create 时指定的系统域描述"
+        ),
+        code: str | None = Field(
+            default=None,
+            description="create 时指定的系统前缀编码（2-32 位大写字母/数字，唯一）",
         ),
         system_id: uuid.UUID | None = Field(
             default=None,
@@ -616,21 +639,38 @@ def register_manage_tools(mcp: FastMCP) -> None:
         - add_projects / remove_projects：增量维护归属（幂等），不动未传入的关联
           （决定 dev 对悬浮需求的可见性与影响评估聚合）
         - bind_keys：把该系统授权给目标 Key（进入其 scope.systems；定位方式 key_ids > role_filter > grant_all）
+        - unbind_keys：从目标 Key 移除该系统授权（定位方式同 bind_keys）
         """
         try:
             key_id_actor = get_current_key_id()
             async with transactional_session() as session:
                 if action == "create":
                     if not name:
-                        raise ValueError("create 操作必须指定 name")
+                        raise UserInputError("create 操作必须指定 name")
+                    if code is not None and not re.fullmatch(r"[A-Z0-9]{2,32}", code):
+                        raise PayloadValidationError(
+                            "code 必须为 2-32 位大写字母或数字（如 HIS）"
+                        )
                     sys_obj = await create_system(
-                        session, name=name, description=description or ""
+                        session,
+                        name=name,
+                        description=description or "",
+                        code=code,
+                    )
+                    await write_audit_log(
+                        session,
+                        actor=key_id_actor,
+                        action="create",
+                        target_type="system",
+                        target_id=sys_obj.id,
+                        detail={"name": name, "description": description or ""},
                     )
                     return ManageSystemOutput(
                         action="create",
                         system_id=str(sys_obj.id),
                         name=sys_obj.name,
                         description=description,
+                        code=sys_obj.code,
                     )
                 if action == "list":
                     rows = await list_systems(session)
@@ -644,6 +684,7 @@ def register_manage_tools(mcp: FastMCP) -> None:
                             {
                                 "system_id": str(row.id),
                                 "name": row.name,
+                                "code": row.code,
                                 "description": row.description,
                                 "project_count": len(pids),
                                 "project_ids": sorted(str(p) for p in pids),
@@ -652,18 +693,39 @@ def register_manage_tools(mcp: FastMCP) -> None:
                     return ManageSystemOutput(action="list", systems=result)
 
                 if not system_id:
-                    raise ValueError("set_projects / add_projects / remove_projects / bind_keys 必须指定 system_id")
+                    raise UserInputError("set_projects / add_projects / remove_projects / bind_keys 必须指定 system_id")
                 exists = await get_system(session, system_id)
                 if exists is None:
-                    raise ValueError(f"system 不存在: {system_id}")
+                    raise UserInputError(f"system 不存在: {system_id}")
 
+                if action == "set_projects" and project_ids is None:
+                    # 覆盖语义的破坏性操作：缺参不能等同于“清空全部归属”。
+                    raise PayloadValidationError(
+                        "set_projects 必须显式提供 project_ids；"
+                        "如需清空全部归属，请明确传入空列表（或后续使用 allow_empty 开关）"
+                    )
                 pid_uuids = [uuid.UUID(str(p)) for p in (project_ids or [])]
                 if action == "set_projects":
                     await _assert_projects_have_profile(session, pid_uuids)
+                    before_ids = await get_system_project_ids(
+                        session, system_id=system_id
+                    )
                     await set_system_projects(
                         session,
                         system_id=system_id,
                         project_ids=pid_uuids,
+                    )
+                    after_ids = set(pid_uuids)
+                    await write_audit_log(
+                        session,
+                        actor=key_id_actor,
+                        action="set_projects",
+                        target_type="system",
+                        target_id=system_id,
+                        detail={
+                            "added": sorted(str(p) for p in after_ids - before_ids),
+                            "removed": sorted(str(p) for p in before_ids - after_ids),
+                        },
                     )
                     return ManageSystemOutput(
                         action="set_projects",
@@ -676,6 +738,17 @@ def register_manage_tools(mcp: FastMCP) -> None:
                     added = await add_system_projects(
                         session, system_id=system_id, project_ids=pid_uuids
                     )
+                    await write_audit_log(
+                        session,
+                        actor=key_id_actor,
+                        action="add_projects",
+                        target_type="system",
+                        target_id=system_id,
+                        detail={
+                            "project_ids": sorted(str(p) for p in pid_uuids),
+                            "added_count": added,
+                        },
+                    )
                     return ManageSystemOutput(
                         action="add_projects",
                         system_id=str(system_id),
@@ -685,6 +758,17 @@ def register_manage_tools(mcp: FastMCP) -> None:
                 if action == "remove_projects":
                     removed = await remove_system_projects(
                         session, system_id=system_id, project_ids=pid_uuids
+                    )
+                    await write_audit_log(
+                        session,
+                        actor=key_id_actor,
+                        action="remove_projects",
+                        target_type="system",
+                        target_id=system_id,
+                        detail={
+                            "project_ids": sorted(str(p) for p in pid_uuids),
+                            "removed_count": removed,
+                        },
                     )
                     return ManageSystemOutput(
                         action="remove_projects",
@@ -707,11 +791,26 @@ def register_manage_tools(mcp: FastMCP) -> None:
                         affected_key_ids=[str(k.id) for k in updated],
                     )
 
-                raise ValueError(f"未知 action: {action}")
+                if action == "unbind_keys":
+                    updated = await remove_access_key_systems(
+                        session,
+                        system_ids=[system_id],
+                        key_ids=_normalize_uuid_list(key_ids),
+                        role_filter=role_filter,
+                        grant_all=grant_all,
+                        actor=key_id_actor,
+                    )
+                    return ManageSystemOutput(
+                        action="unbind_keys",
+                        system_id=str(system_id),
+                        affected_key_ids=[str(k.id) for k in updated],
+                    )
+
+                raise UserInputError(f"未知 action: {action}")
         except Exception as e:
             raise to_tool_error(e) from e
 
-    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
+    @mcp.tool(annotations=NON_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS)
     async def manage_project_profile(
         action: Literal["create", "update"] = Field(description="操作类型"),
         profile: ProjectProfileInput = Field(description="项目画像内容"),
@@ -748,6 +847,10 @@ def register_manage_tools(mcp: FastMCP) -> None:
             lifespan_ctx = get_lifespan_context()
             key_id = get_current_key_id()
 
+            out: ManageProjectProfileOutput | None = None
+            embed_project_id: uuid.UUID | None = None
+            embed_node_id: uuid.UUID | None = None
+
             async with transactional_session() as session:
                 if action == "create":
                     props = _profile_properties(profile)
@@ -762,14 +865,16 @@ def register_manage_tools(mcp: FastMCP) -> None:
                         properties=props,
                         tags=profile.tags,
                         created_by=key_id,
-                        generate_vector=True,
+                        # 画像不依赖向量即可用；向量由后台补，避免 embedding 故障
+                        # 阻塞建档/建 Key。
+                        generate_vector=False,
                     )
                     # create 时若项目已存在其他 approved 画像，附 warning 提示
                     # （"取最新画像"策略下重复画像会静默漂移）
                     existing = await _has_approved_profile(
                         session, profile_id, node.id
                     )
-                    return ManageProjectProfileOutput(
+                    out = ManageProjectProfileOutput(
                         project_id=profile_id,
                         node_id=node.id,
                         action="create",
@@ -780,15 +885,16 @@ def register_manage_tools(mcp: FastMCP) -> None:
                             " 将取最新一条" if existing else None
                         ),
                     )
+                    embed_project_id, embed_node_id = profile_id, node.id
                 elif action == "update":
                     if not node_id:
-                        raise ValueError("update 操作必须指定 node_id")
+                        raise UserInputError("update 操作必须指定 node_id")
                     # 校验目标节点确实是 ProjectProfile（防跨类型修改导致语义漂移）
                     from mem_lake.knowledge.repository import get_node
 
                     target = await get_node(session, node_id)
                     if target.type != "ProjectProfile":
-                        raise ValueError(
+                        raise UserInputError(
                             f"node_id 非 ProjectProfile 类型: {target.type}，"
                             "manage_project_profile 仅维护项目画像节点"
                         )
@@ -803,11 +909,13 @@ def register_manage_tools(mcp: FastMCP) -> None:
                         properties=props,
                         tags=profile.tags,
                         actor=key_id,
-                        regenerate_vector=True,
+                        regenerate_vector=False,
                     )
+                    # 先清旧向量：异步补向量完成前，旧内容的语义向量不能继续参与检索。
+                    await delete_node_embeddings(session, node_ids=[node.id])
                     # ProjectProfile 节点必归属项目（画像链路 project_id 恒有值）
                     assert node.project_id is not None
-                    return ManageProjectProfileOutput(
+                    out = ManageProjectProfileOutput(
                         # 出参 project_id 取实际节点归属，而非调用方传入/生成的 profile_id
                         project_id=node.project_id,
                         node_id=node.id,
@@ -815,8 +923,15 @@ def register_manage_tools(mcp: FastMCP) -> None:
                         status=node.status,
                         version=node.version,
                     )
+                    embed_project_id, embed_node_id = node.project_id, node.id
                 else:
-                    raise ValueError(f"未知 action: {action}")
+                    raise UserInputError(f"未知 action: {action}")
+
+            # commit 后再入队；入队失败仅告警，不阻断画像可用性。
+            if embed_node_id is not None:
+                await _safe_enqueue_embed(embed_project_id, [embed_node_id])
+            assert out is not None
+            return out
         except (NodeNotFoundError, SchemaValidationError, PayloadValidationError, ValueError) as e:
             raise to_tool_error(e) from e
 
@@ -836,6 +951,7 @@ def register_manage_tools(mcp: FastMCP) -> None:
         """
         try:
             validate_project_access(project_id)
+            batch_size = max(1, min(int(batch_size), 500))
             actor = get_current_key_id()
 
             existing = await find_running_task(project_id)
@@ -856,7 +972,7 @@ def register_manage_tools(mcp: FastMCP) -> None:
         except (NodeNotFoundError, ValueError) as e:
             raise to_tool_error(e) from e
 
-    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
+    @mcp.tool(annotations=READ_TOOL_ANNOTATIONS)
     async def get_reindex_status(
         task_id: uuid.UUID = Field(description="reindex_project_vectors 返回的任务 ID"),
     ) -> ReindexStatusOutput:
@@ -864,9 +980,8 @@ def register_manage_tools(mcp: FastMCP) -> None:
         try:
             task = await get_task_record(task_id)
             if task is None:
-                raise ValueError(f"任务不存在: {task_id}")
-            # reindex_project_vectors 创建的任务必有 project_id（整库重嵌按项目定位）
-            assert task.project_id is not None
+                raise UserInputError(f"任务不存在: {task_id}")
+            # 节点级补向量任务（审批异步嵌入）project_id 可为 NULL。
             return ReindexStatusOutput(
                 task_id=task.id,
                 project_id=task.project_id,
@@ -969,6 +1084,14 @@ def _project_scope_list(access_key: AccessKey) -> list[str]:
     return [str(x) for x in (scope or [])]
 
 
+def _system_scope_list(access_key: AccessKey) -> list[str]:
+    """AccessKey.project_scope.systems → system ID 字符串列表。"""
+    scope = access_key.project_scope
+    if isinstance(scope, dict):
+        return [str(s) for s in scope.get("systems", [])]
+    return []
+
+
 def _to_key_list_output(keys: Sequence[AccessKey]) -> AccessKeyListOutput:
     """AccessKey 列表 → AccessKeyListOutput 装配。"""
     items = [_to_access_key_output(k) for k in keys]
@@ -991,6 +1114,7 @@ def _to_access_key_output(access_key: AccessKey) -> AccessKeyOutput:
         name=access_key.name,
         owner=access_key.owner,
         project_scope=_project_scope_list(access_key),
+        system_scope=_system_scope_list(access_key),
         status=access_key.status,
         lax_mode=bool(access_key.lax_mode),
         created_at=created_at,

@@ -30,12 +30,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from mem_lake.approval.models import ApprovalBatch
 from mem_lake.approval.service import (
     PayloadValidationError,
+    _find_by_idempotency_key,
+    get_batch_detail,
 )
 from mem_lake.auth.rbac import DEV_UPDATABLE_NODE_TYPES
 from mem_lake.config import get_settings
-from mem_lake.gateway.access import is_requirement_visible
+from mem_lake.errors import UserInputError
+from mem_lake.gateway.access import is_node_visible, is_requirement_visible
 from mem_lake.gateway.dependencies import (
     get_current_key_id,
+    get_current_lax_mode,
     get_current_project_scope,
     get_current_role,
     get_current_system_scope,
@@ -55,6 +59,8 @@ from mem_lake.gateway.tools._shared import (
     build_node_item,
     build_update_node_item,
     get_lifespan_context,
+    is_vector_degraded,
+    resolve_write_mode,
     submit_write_batch,
     to_tool_error,
 )
@@ -203,9 +209,9 @@ class RelationInput(StrictInputModel):
     @model_validator(mode="after")  # type: ignore[untyped-decorator]
     def _require_one_endpoint(self) -> "RelationInput":
         if (self.from_id is None) == (self.from_ref is None):
-            raise ValueError("from_id 与 from_ref 必须二选一")
+            raise UserInputError("from_id 与 from_ref 必须二选一")
         if (self.to_id is None) == (self.to_ref is None):
-            raise ValueError("to_id 与 to_ref 必须二选一")
+            raise UserInputError("to_id 与 to_ref 必须二选一")
         return self
 
 
@@ -257,6 +263,10 @@ class ValidateRequirementItemOutput(BaseModel):  # type: ignore[misc]
     warnings: list[str] = Field(default=[])
     conflicts: list[dict[str, Any]] = Field(default=[])
     suggestion: str | None = None
+    degraded: bool = Field(
+        default=False, description="向量引擎降级时冲突预检不完整"
+    )
+    degraded_reason: str | None = None
 
 
 class ValidateRequirementsOutput(BaseModel):  # type: ignore[misc]
@@ -389,6 +399,111 @@ async def _assert_submission_ownership(
     if owner is not None and owner != key_id:
         raise PayloadValidationError(
             f"submission_id {submission_id} 已被其他提交者使用，禁止复用"
+        )
+
+
+def _infer_replay_decision(batch: ApprovalBatch) -> str | None:
+    """从批次终态/冲突提示推断首次提交时的 decision。"""
+    review_comment = str(getattr(batch, "review_comment", None) or "").strip()
+    if batch.status == "approved" and review_comment.startswith("auto_approved"):
+        return "auto_approved"
+    hint = getattr(batch, "conflict_hint", None)
+    if (
+        batch.status == "pending_review"
+        and isinstance(hint, dict)
+        and hint.get("has_conflict")
+    ):
+        return "needs_human_review"
+    return None
+
+
+async def _affected_from_batch(
+    session: AsyncSession, batch: ApprovalBatch
+) -> list[dict[str, Any]]:
+    """从 bind 批次 items 重建首次回执的 affected 列表。"""
+    entries: list[tuple[uuid.UUID, Any]] = []
+    for item in batch.items or []:
+        if item.item_type != "node" or item.action != "update":
+            continue
+        payload = item.payload or {}
+        if "node_id" not in payload or "project_id" not in payload:
+            continue
+        try:
+            node_id = uuid.UUID(str(payload["node_id"]))
+        except (ValueError, TypeError, AttributeError):
+            continue
+        entries.append((node_id, payload.get("project_id")))
+    if not entries:
+        return []
+
+    result = await session.execute(
+        select(KnowledgeNode.id, KnowledgeNode.type, KnowledgeNode.title).where(
+            KnowledgeNode.id.in_([node_id for node_id, _ in entries]),
+            KnowledgeNode.is_deleted == False,  # noqa: E712
+        )
+    )
+    rows = {row[0]: (row[1], row[2]) for row in result.all()}
+    affected: list[dict[str, Any]] = []
+    for node_id, project_id in entries:
+        row = rows.get(node_id)
+        if row is None:
+            continue
+        affected.append(
+            {
+                "node_id": str(node_id),
+                "node_type": row[0],
+                "title": row[1],
+                "project_id": str(project_id) if project_id else None,
+            }
+        )
+    return affected
+
+
+async def _replay_batch_by_operation_id(
+    *,
+    operation_id: str | None,
+    batch_type: str,
+    key_id: str,
+) -> WriteToolOutput | None:
+    """在“计算是否有变更”之前做幂等重放。
+
+    某些工具（update_requirements / bind）在审批完成后再重试时，节点已处于
+    目标状态，会命中“无实际变更”而在 submit_batch 幂等查询之前提前报错。
+    这里先按 operation_id 查既有批次，命中时返回与首次回执等价的关键字段。
+    """
+    if operation_id is None:
+        return None
+    async with readonly_session() as session:
+        existing = await _find_by_idempotency_key(
+            session,
+            submitted_by=key_id,
+            batch_type=batch_type,
+            operation_id=operation_id,
+        )
+        if existing is None:
+            return None
+        batch = await get_batch_detail(session, existing.id)
+
+        decision = _infer_replay_decision(batch)
+        if decision == "auto_approved":
+            mode = "lax"
+        else:
+            mode = resolve_write_mode(
+                key_lax_mode=get_current_lax_mode(),
+                lax_enabled=get_settings().LAX_MODE_ENABLED,
+            )
+
+        # bind 首次回执把 affected 作为确定性依据；重试必须能重建它。
+        affected = None
+        if getattr(batch, "batch_type", None) == "bind_requirement":
+            affected = await _affected_from_batch(session, batch)
+
+        return WriteToolOutput.from_batch(
+            batch,
+            decision=decision,
+            mode=mode,
+            affected=affected,
+            conflict_hint=batch.conflict_hint,
         )
 
 
@@ -555,6 +670,15 @@ async def _update_requirements_batch(
         )
     if properties_patch is not None and not isinstance(properties_patch, dict):
         raise PayloadValidationError("properties_patch 必须为 JSON 对象")
+
+    if operation_id is not None:
+        replayed = await _replay_batch_by_operation_id(
+            operation_id=operation_id,
+            batch_type="update_node",
+            key_id=get_current_key_id(),
+        )
+        if replayed is not None:
+            return replayed
 
     await _validate_requirement_refs(
         None, [str(nid) for nid in node_ids], "批量更新引用"
@@ -741,6 +865,7 @@ async def _validate_requirements_core(
 
     candidates: dict[int, list[Any]] = {}
     candidate_ids: list[uuid.UUID] = []
+    degraded_by_idx: dict[int, str] = {}
     for pos, idx in enumerate(searchable):
         it = prepared[idx][0]
         result = await hybrid_search(
@@ -755,11 +880,20 @@ async def _validate_requirements_core(
             ),
             query_vector=vectors[pos] if vectors else None,
         )
+        degraded_map = result.get("degraded") or {}
+        if degraded_map:
+            degraded_by_idx[idx] = "; ".join(
+                f"{k}: {v}" for k, v in degraded_map.items()
+            )
+        vector_degraded = is_vector_degraded(degraded_map)
         raw = [
             r
             for r in result.get("fused", [])
             if r.score is not None
-            and (r.score_kind == "fulltext" or r.score >= threshold)
+            and (
+                (r.score_kind == "fulltext" and not vector_degraded)
+                or r.score >= threshold
+            )
         ]
         candidates[idx] = raw
         candidate_ids.extend(r.node_id for r in raw)
@@ -803,6 +937,8 @@ async def _validate_requirements_core(
                 ),
                 conflicts=conflicts,
                 suggestion=suggestion,
+                degraded=idx in degraded_by_idx,
+                degraded_reason=degraded_by_idx.get(idx),
             )
         )
 
@@ -1268,6 +1404,15 @@ def register_write_tools(mcp: FastMCP) -> None:
                 )
             uniq = list(dict.fromkeys(requirement_ids))
 
+            if operation_id is not None:
+                replayed = await _replay_batch_by_operation_id(
+                    operation_id=operation_id,
+                    batch_type="bind_requirement",
+                    key_id=get_current_key_id(),
+                )
+                if replayed is not None:
+                    return replayed
+
             affected: list[dict[str, Any]] = []
             async with readonly_session() as session:
                 for rid in uniq:
@@ -1468,11 +1613,23 @@ async def _validate_dev_artifacts(
                     if ref not in ref_set:
                         errors.append(f"未知 ref 名（未在 artifacts 声明）: {ref}")
                     continue
-                # UUID：必须存在
+                # UUID：必须存在，且对当前调用者可见（项目/system 两级 scope）
                 try:
-                    await get_node(session, uuid.UUID(str(ref)))
+                    ref_node = await get_node(session, uuid.UUID(str(ref)))
                 except NodeNotFoundError:
                     errors.append(f"引用 UUID 不存在: {ref}")
+                    continue
+                if not await is_node_visible(
+                    session,
+                    node=ref_node,
+                    role=get_current_role(),
+                    project_scope=get_current_project_scope(),
+                    system_scope=get_current_system_scope(),
+                ):
+                    errors.append(
+                        f"引用 UUID 不在当前调用者可见范围: {ref} "
+                        f"({ref_node.type})"
+                    )
             if r.from_ref == r.to_ref:
                 errors.append(f"自引用（from_ref == to_ref）: {r.from_ref}")
         if errors:
@@ -1696,6 +1853,7 @@ async def _update_node_impl(
             content=content,
             properties=properties,
             tags=tags,
+            base_version=node.version,
         )
     ]
     return await submit_write_batch(
