@@ -3,7 +3,8 @@ models/
 tests/
 docs/
 scripts/
-deploy/
+deploy/*
+!deploy/entrypoint.sh
 .env
 .env.local
 .git/
