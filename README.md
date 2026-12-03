@@ -41,3 +41,7 @@ MCP 客户端配置：
 ## 详细文档
 
 部署、配置、备份恢复与日常运维操作见 [DEPLOYMENT.md](DEPLOYMENT.md)。
+
+## 友情链接
+
+- [dsh-memlake-panel](https://github.com/easy12138s/dsh-memlake-panel)：MemLake 的 DeepSeek Harness 工作台插件。
