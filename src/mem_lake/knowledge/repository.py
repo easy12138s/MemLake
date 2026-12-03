@@ -1112,6 +1112,34 @@ async def get_system_projects_map(
     return mapping
 
 
+async def get_project_systems_map(
+    session: AsyncSession, *, project_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, list[tuple[uuid.UUID, str, str | None]]]:
+    """一次批量返回 project → system 列表（system_id/name/code）。
+
+    数据源是 system_project + system。一个项目可挂多个 system，因此值为列表；
+    未挂载项目不出现在返回字典中（调用方按空列表处理）。
+    供 get_project_info(include_system_meta=true) 与第三方面板精确分组使用。
+    """
+    if not project_ids:
+        return {}
+    result = await session.execute(
+        select(
+            SystemProject.project_id,
+            System.id,
+            System.name,
+            System.code,
+        )
+        .join(System, System.id == SystemProject.system_id)
+        .where(SystemProject.project_id.in_(project_ids))
+        .order_by(System.name, System.id)
+    )
+    mapping: dict[uuid.UUID, list[tuple[uuid.UUID, str, str | None]]] = {}
+    for project_id, system_id, name, code in result.all():
+        mapping.setdefault(project_id, []).append((system_id, name, code))
+    return mapping
+
+
 async def count_nodes_by_status(session: AsyncSession) -> dict[str, int]:
     """知识节点按状态计数（排除软删除；可视化总览用，只读）。"""
     result = await session.execute(

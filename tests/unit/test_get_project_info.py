@@ -299,3 +299,118 @@ async def test_core_list_admin_empty_explains_semantics():
     assert out.hint
     assert "画像" in out.hint
     assert "manage_system" in out.hint
+
+
+# ============ 项目 → system 映射（第三方面板用） ============
+
+
+async def test_core_list_include_system_meta_multi_and_placeholder():
+    """include_system_meta：多 system 返回全部；未挂载/占位项目返回空数组。"""
+    p1, p2, p3 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    nodes = [FakeNode(p1, "A", "da"), FakeNode(p2, "B", "db")]
+    s1, s2 = uuid.uuid4(), uuid.uuid4()
+    seen: list[uuid.UUID] = []
+
+    async def project_systems_fn(project_ids):
+        seen.extend(project_ids)
+        return {
+            p1: [(s1, "系统甲", "SA"), (s2, "系统乙", None)],
+            p2: [],
+        }
+
+    out = await _get_project_info_core(
+        action="list",
+        project_id=None,
+        include_profile=False,
+        include_scope_meta=False,
+        include_system_meta=True,
+        role="dev",
+        scope=[str(p1), str(p2), str(p3)],
+        system_scope=[str(s1), str(s2)],
+        list_fn=fake_list(nodes),
+        validate_fn=lambda x: None,
+        project_systems_fn=project_systems_fn,
+    )
+    by_id = {i.project_id: i for i in out.projects}
+
+    assert set(seen) == {p1, p2, p3}, "占位项目也应参与批量映射查询"
+    assert by_id[p1].system_ids == [str(s1), str(s2)]
+    assert by_id[p1].system_names == ["系统甲", "系统乙"]
+    assert by_id[p1].system_codes == ["SA", None]
+    assert by_id[p2].system_ids == []
+    assert by_id[p3].system_ids == [], "无画像占位项目也应返回空数组而非 None"
+
+
+async def test_core_system_meta_filters_to_visible_systems():
+    """非 admin 只返回 system_scope 内的归属，避免泄漏不可见 system。"""
+    p = uuid.uuid4()
+    s1, s2 = uuid.uuid4(), uuid.uuid4()
+
+    async def project_systems_fn(_project_ids):
+        return {p: [(s1, "系统甲", "SA"), (s2, "系统乙", None)]}
+
+    out = await _get_project_info_core(
+        action="list",
+        project_id=None,
+        include_profile=False,
+        include_scope_meta=False,
+        include_system_meta=True,
+        role="dev",
+        scope=[str(p)],
+        system_scope=[str(s1)],
+        list_fn=fake_list([FakeNode(p, "A", "da")]),
+        validate_fn=lambda x: None,
+        project_systems_fn=project_systems_fn,
+    )
+    assert out.projects[0].system_ids == [str(s1)]
+    assert out.projects[0].system_names == ["系统甲"]
+
+
+async def test_core_list_without_system_meta_does_not_query():
+    p = uuid.uuid4()
+    called = False
+
+    async def project_systems_fn(project_ids):
+        nonlocal called
+        called = True
+        return {}
+
+    out = await _get_project_info_core(
+        action="list",
+        project_id=None,
+        include_profile=False,
+        include_scope_meta=False,
+        role="admin",
+        scope=[],
+        list_fn=fake_list([FakeNode(p, "A", "da")]),
+        validate_fn=lambda x: None,
+        project_systems_fn=project_systems_fn,
+    )
+    assert called is False
+    assert out.projects[0].system_ids == []
+
+
+async def test_core_get_include_system_meta():
+    p = uuid.uuid4()
+    sid = uuid.uuid4()
+
+    async def project_systems_fn(project_ids):
+        assert project_ids == [p]
+        return {p: [(sid, "系统甲", "SA")]}
+
+    out = await _get_project_info_core(
+        action="get",
+        project_id=p,
+        include_profile=False,
+        include_scope_meta=False,
+        include_system_meta=True,
+        role="admin",
+        scope=[],
+        list_fn=fake_list([FakeNode(p, "A", "da")]),
+        validate_fn=lambda x: None,
+        project_systems_fn=project_systems_fn,
+    )
+    assert out.project is not None
+    assert out.project.system_ids == [str(sid)]
+    assert out.project.system_names == ["系统甲"]
+    assert out.project.system_codes == ["SA"]

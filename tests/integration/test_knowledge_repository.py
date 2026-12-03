@@ -1625,3 +1625,35 @@ class TestSetNodeProject:
             project_id=uuid.uuid4(), actor="ak_pm",
         )
         mock_embedding_client.embed.assert_not_called()
+
+
+# ============================================================================
+# System ↔ Project 批量映射（get_project_info 的 system_meta 数据源）
+# ============================================================================
+
+
+async def test_get_project_systems_map_batch(db_session):
+    """一次批量返回 project → systems；多归属返回全部，未归属不伪造。"""
+    from mem_lake.knowledge.repository import (
+        add_system_projects,
+        create_system,
+        get_project_systems_map,
+        set_system_projects,
+    )
+
+    s1 = await create_system(db_session, name=f"sys-a-{uuid.uuid4().hex[:8]}")
+    s2 = await create_system(db_session, name=f"sys-b-{uuid.uuid4().hex[:8]}")
+    p1, p2, p3 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+
+    await set_system_projects(db_session, system_id=s1.id, project_ids=[p1, p2])
+    await add_system_projects(db_session, system_id=s2.id, project_ids=[p1])
+
+    mapping = await get_project_systems_map(
+        db_session, project_ids=[p1, p2, p3]
+    )
+
+    p1_systems = {name for _sid, name, _code in mapping[p1]}
+    p2_systems = {name for _sid, name, _code in mapping[p2]}
+    assert p1_systems == {s1.name, s2.name}, "多归属项目必须返回全部 system"
+    assert p2_systems == {s1.name}
+    assert mapping.get(p3, []) == [], "未挂载项目不能伪造归属"

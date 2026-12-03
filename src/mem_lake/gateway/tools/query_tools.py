@@ -4,7 +4,7 @@
 
 包含工具：
 - list_requirements（PM/Dev/Admin）：清单式枚举需求（分页+module/source_doc 过滤）
-- get_project_info（PM/Dev/Admin）：枚举/查询项目画像 + scope 自证
+- get_project_info（PM/Dev/Admin）：枚举/查询项目画像 + scope 自证 + 项目→system 映射
 - get_requirement_context（PM/Dev/Admin）：查询需求上下文（关联节点+关系链）
 - query_audit_log（Admin）：查询审计日志
 
@@ -51,6 +51,7 @@ from mem_lake.knowledge.models import KnowledgeNode
 from mem_lake.knowledge.repository import (
     NodeNotFoundError,
     get_node,
+    get_project_systems_map,
     list_project_profiles,
     list_systems,
 )
@@ -88,6 +89,18 @@ class ProjectInfo(BaseModel):
         default=True,
         description="false=scope 内但尚未创建画像（占位条目）——admin 可用 "
         "manage_project_profile 补建以暴露 name/work_dir/repo",
+    )
+    system_ids: list[str] = Field(
+        default_factory=list,
+        description="当前调用者可见的 system ID（include_system_meta=true 时返回；空数组=未挂载/不可见）",
+    )
+    system_names: list[str] = Field(
+        default_factory=list,
+        description="对应 system 名称，与 system_ids 同序",
+    )
+    system_codes: list[str | None] = Field(
+        default_factory=list,
+        description="对应 system code（可空），与 system_ids 同序",
     )
 
 
@@ -505,11 +518,19 @@ def register_query_tools(mcp: FastMCP) -> None:
             default=False,
             description="为 true 时附 scope 自证（project 维度 + system 维度 visible_systems）",
         ),
+        include_system_meta: bool = Field(
+            default=False,
+            description="为 true 时每个项目附当前调用者可见的 "
+            "system_ids/system_names/system_codes（数据源 system_project；"
+            "多 system 项目返回多个，未挂载/不可见返回空数组）",
+        ),
     ) -> GetProjectInfoOutput:
         """枚举/查询项目画像（admin 全量；pm/dev 仅 scope 内，只读）。
 
         get 越权返回权限拒绝；scope 内无画像的项目返回占位条目（name=None）。
         同一项目多画像时取最新一条。
+        include_system_meta=true 时返回项目→system 精确映射，供第三方展示面板
+        直接分组，不需要按 system 数量推断。
         """
         try:
             role = get_current_role()
@@ -521,12 +542,16 @@ def register_query_tools(mcp: FastMCP) -> None:
                     project_id=project_id,
                     include_profile=include_profile,
                     include_scope_meta=include_scope_meta,
+                    include_system_meta=include_system_meta,
                     role=role,
                     scope=scope,
                     system_scope=system_scope,
                     list_fn=lambda **kw: list_project_profiles(session, **kw),
                     validate_fn=validate_project_access,
                     list_systems_fn=lambda: list_systems(session),
+                    project_systems_fn=lambda project_ids: get_project_systems_map(
+                        session, project_ids=project_ids
+                    ),
                 )
         except (ValueError, ToolError) as e:
             raise to_tool_error(e) from e
@@ -831,6 +856,31 @@ def _build_scope_meta(
     )
 
 
+async def _apply_project_systems(
+    projects: list[ProjectInfo],
+    project_systems_fn: Callable[
+        [list[uuid.UUID]],
+        Awaitable[dict[uuid.UUID, list[tuple[uuid.UUID, str, str | None]]]],
+    ]
+    | None,
+    *,
+    allowed_system_ids: set[str] | None = None,
+) -> None:
+    """批量填充项目 → system 映射；非 admin 仅保留可见 system，未挂载保持空数组。"""
+    if not projects or project_systems_fn is None:
+        return
+    mapping = await project_systems_fn([p.project_id for p in projects])
+    for project in projects:
+        systems = mapping.get(project.project_id, [])
+        if allowed_system_ids is not None:
+            systems = [
+                item for item in systems if str(item[0]) in allowed_system_ids
+            ]
+        project.system_ids = [str(system_id) for system_id, _name, _code in systems]
+        project.system_names = [name for _id, name, _code in systems]
+        project.system_codes = [code for _id, _name, code in systems]
+
+
 async def _get_project_info_core(
     *,
     action: str,
@@ -843,6 +893,12 @@ async def _get_project_info_core(
     validate_fn: Callable[[uuid.UUID], None],
     system_scope: list[str] | None = None,
     list_systems_fn: Callable[[], Awaitable[list[Any]]] | None = None,
+    include_system_meta: bool = False,
+    project_systems_fn: Callable[
+        [list[uuid.UUID]],
+        Awaitable[dict[uuid.UUID, list[tuple[uuid.UUID, str, str | None]]]],
+    ]
+    | None = None,
 ) -> GetProjectInfoOutput:
     """get_project_info 的核心逻辑（与 FastMCP 上下文解耦，便于单测）。
 
@@ -850,9 +906,12 @@ async def _get_project_info_core(
     validate_fn：validate_project_access 的封装（越权抛 ToolError）。
     include_scope_meta 且 list_systems_fn 提供时，scope_meta 还会回显 system 维度
     （可见 system id+name+code 列表），供 dev/pm 自查能否检索哪些 system。
+    include_system_meta 且 project_systems_fn 提供时，每个项目附带
+    system_ids/system_names/system_codes（数据源 system_project）。
     """
     is_admin = role == "admin"
     system_scope = system_scope or []
+    allowed_system_ids = None if is_admin else set(system_scope)
 
     if action == "list":
         visible_ids = None if is_admin else [uuid.UUID(s) for s in scope]
@@ -888,6 +947,12 @@ async def _get_project_info_core(
                 "空清单表示尚未创建任何项目画像，不代表无项目或无归属。项目身份与"
                 "system 归属请用 manage_system action=list 的 project_ids 对账。"
             )
+        if include_system_meta:
+            await _apply_project_systems(
+                projects,
+                project_systems_fn,
+                allowed_system_ids=allowed_system_ids,
+            )
         scope_meta = (
             _build_scope_meta(
                 is_admin,
@@ -909,6 +974,12 @@ async def _get_project_info_core(
         validate_fn(project_id)
         nodes = await list_fn(project_ids=[project_id], limit=1)
         project = _to_project_info(nodes[0], include_profile) if nodes else None
+        if include_system_meta and project is not None:
+            await _apply_project_systems(
+                [project],
+                project_systems_fn,
+                allowed_system_ids=allowed_system_ids,
+            )
         scope_meta = (
             _build_scope_meta(
                 is_admin,
