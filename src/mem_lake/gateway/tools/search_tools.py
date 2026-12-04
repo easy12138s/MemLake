@@ -81,7 +81,9 @@ class SearchItemOutput(BaseModel):
     title: str = Field(description="标题")
     content: str = Field(description="摘要")
     node_type: str = Field(description="类型")
-    score: float | None = Field(description="分数")
+    score: float | None = Field(
+        description="向量命中时为余弦分；纯全文命中时保留 RRF 分；非正确率"
+    )
     vector_score: float | None = Field(default=None, description="向量余弦分")
     vector_ready: bool = Field(
         default=False,
@@ -283,7 +285,7 @@ def register_search_tools(mcp: FastMCP) -> None:
         不要用本工具做全量枚举。
 
         - system_id/project_id 均不传时按 Key 绑定的唯一 system 兜底
-        - 出参 fused 的 score 为向量余弦分（0~1）；query_terms 回显全文实际分词
+        - score：向量命中为余弦分，纯全文命中保留 RRF 分；query_terms 回显全文分词
         - 要查某需求的关联产物用 get_requirement_context；影响分析用 analyze_impact_scope
         """
         try:

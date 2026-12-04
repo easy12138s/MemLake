@@ -5,6 +5,8 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 
 from mem_lake.gateway.tools import review_tools
 from mem_lake.gateway.tools.review_tools import _review_submission_core
@@ -260,3 +262,58 @@ async def test_review_submission_filters_batch_ids_in_query_and_reports_more(mon
     assert out.has_more is True
     assert out.remaining == 5
     assert out.processed == 2
+
+
+@pytest.mark.asyncio
+async def test_review_submission_has_more_excludes_pending_human_conflict(monkeypatch):
+    """冲突批次仍计入 remaining，但无后续页时不得诱导继续 auto。"""
+    batch = _batch()
+
+    @asynccontextmanager
+    async def fake_session():
+        yield None
+
+    async def fake_list(session, **kwargs):
+        return [batch]
+
+    async def fake_auto(session, **kwargs):
+        return {
+            "decision": "needs_human_review",
+            "conflict_hint": {"has_conflict": True},
+            "batch": batch,
+            "created_node_ids": [],
+        }
+
+    async def fake_count(session, **kwargs):
+        return 1
+
+    monkeypatch.setattr(review_tools, "readonly_session", fake_session)
+    monkeypatch.setattr(review_tools, "transactional_session", fake_session)
+    monkeypatch.setattr(review_tools, "list_pending_batches", fake_list)
+    monkeypatch.setattr(review_tools, "auto_process_batch", fake_auto)
+    monkeypatch.setattr(review_tools, "count_pending_batches", fake_count)
+
+    out = await _review_submission_core(
+        submission_id=uuid.uuid4(),
+        action="auto",
+        review_comment=None,
+        batch_ids=None,
+        reviewed_by="ak_admin",
+        graph_store=object(),
+        embedding_client=object(),
+        vector_searcher=object(),
+        limit=1,
+    )
+
+    assert out.has_more is False
+    assert out.remaining == 1
+
+
+@pytest.mark.asyncio
+async def test_review_reject_blank_comment_returns_actionable_error():
+    mcp = FastMCP(name="test")
+    review_tools.register_review_tools(mcp)
+    tool = await mcp.get_tool("review_reject")
+
+    with pytest.raises(ToolError, match="review_comment 不能为空"):
+        await tool.fn(batch_id=uuid.uuid4(), review_comment="  ")

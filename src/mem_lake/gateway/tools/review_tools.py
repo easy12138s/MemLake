@@ -128,8 +128,15 @@ class ReviewSubmissionOutput(BaseModel):  # type: ignore[misc]
     action: str
     processed: int
     items: list[SubmissionItemResult]
-    has_more: bool = False
-    remaining: int = 0
+    has_more: bool = Field(
+        default=False,
+        description="当前游标页之后是否还有未处理批次；不含本页 needs_human_review，"
+        "不得仅凭本字段重复 auto",
+    )
+    remaining: int = Field(
+        default=0,
+        description="当前筛选下全部 pending 数，可能包含 needs_human_review 待人工批次",
+    )
 
 
 class SubmissionBatchItem(BaseModel):  # type: ignore[misc]
@@ -279,6 +286,7 @@ async def _review_submission_core(
             after_batch_id=after_batch_id,
             limit=limit + 1,
         )
+    page_has_more = len(batches) > limit
     batches = batches[:limit]
 
     results: list[SubmissionItemResult] = []
@@ -369,7 +377,7 @@ async def _review_submission_core(
         action=action,
         processed=len(results),
         items=results,
-        has_more=remaining > 0,
+        has_more=page_has_more,
         remaining=remaining,
     )
 
@@ -490,7 +498,7 @@ def register_review_tools(mcp: FastMCP) -> None:
         review_comment 为必填，需说明退回原因供提交者参考。
         """
         if not review_comment or not review_comment.strip():
-            raise to_tool_error(ValueError("review_comment 不能为空"))
+            raise to_tool_error(UserInputError("review_comment 不能为空"))
         try:
             async with transactional_session() as session:
                 batch = await approval_review_reject(
