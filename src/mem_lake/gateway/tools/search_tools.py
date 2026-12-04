@@ -277,6 +277,11 @@ def register_search_tools(mcp: FastMCP) -> None:
     ) -> HybridSearchOutput:
         """向量+全文融合检索相似需求（Requirement；按 system/project 隔离，仅 approved）。
 
+        用法：query 写“业务实体+功能词”（如“对账明细”“用户登录 JWT”），
+        不要写完整问句。先用 match_mode=all，召回不足再降 min_score 或改 any；
+        精确查 requirement_key/external_id/module/source_doc 用 list_requirements，
+        不要用本工具做全量枚举。
+
         - system_id/project_id 均不传时按 Key 绑定的唯一 system 兜底
         - 出参 fused 的 score 为向量余弦分（0~1）；query_terms 回显全文实际分词
         - 要查某需求的关联产物用 get_requirement_context；影响分析用 analyze_impact_scope
@@ -333,6 +338,10 @@ def register_search_tools(mcp: FastMCP) -> None:
         ),
     ) -> HybridSearchOutput:
         """向量+全文融合检索研发资产（CodeSnippet/Pitfall/Solution/DesignIntent，仅 approved）。
+
+        用于实现/方案/数据源/踩坑检索。query 用“业务实体+动作或实现名”
+        （如“对账取数”“ReconQueryService”“medical_settlement_flow”），
+        不要写“对账明细的数据源是什么”这类完整问句；查实现优先于查需求标题。
 
         scope 三态：传 project_id 检索单项目；传 system_id 检索该系统下全部项目
         （症状式检索的推荐用法——踩坑/方案跨项目可见）；均不传按 Key 绑定

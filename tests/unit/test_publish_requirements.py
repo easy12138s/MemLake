@@ -65,6 +65,12 @@ async def test_batch_publish_creates_one_batch_per_requirement(monkeypatch):
     )
     monkeypatch.setattr(write_tools, "submit_write_batch", fake_submit)
 
+    async def fake_ownership(*_args, **_kwargs):
+        return None
+
+    # 本用例只验证逐条建批次，submission 归属校验另有测试覆盖；避免无 DB 环境直连。
+    monkeypatch.setattr(write_tools, "_assert_submission_ownership", fake_ownership)
+
     submission_id = uuid.uuid4()
     out = await _publish_requirements_batch(
         system_id=uuid.uuid4(),

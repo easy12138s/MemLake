@@ -8,6 +8,19 @@ version: 1.20.0
 
 > 本文件参数表以工具实际签名（代码）为准；如与运行时 MCP 客户端展示不符，以代码为准。
 
+## 检索配方（30 秒）
+
+- 查需求语义：`search_similar_requirements`；查实现/方案/数据源/踩坑：`search_code_snippets`。
+- 精确字段或全量清单：`list_requirements`（`requirement_key` / `external_id` / `module` / `source_doc_prefix`）。
+- 已知需求查关联实现：`get_requirement_context` / `analyze_impact_scope`。
+- query 写“业务实体 + 动作/实现名”，2～6 个词，不写完整问句：
+  - 差：`对账明细的数据源是什么？`
+  - 好：`对账取数` / `ReconQueryService` / `medical_settlement_flow`
+- 默认先 `match_mode=all, min_score=0.4`；召回不足先降到 `0.3`，再改 `match_mode=any`。`any + min_score=0` 噪声较大，只用于诊断。
+- `score` 是余弦相似度，不是正确率；不要按 0.85 之类的固定阈值理解。
+- 查不到时看 `query_terms` / `degraded` / `candidates_total` / `vector_ready`，先排查 scope、分词、阈值和向量覆盖，不要直接换模型。
+- 刚写入的内容用 `get_requirement_context` 验证，不要用 `search_*` 判断是否已生效。
+
 ## 数据信任说明
 
 ### 数据所有者

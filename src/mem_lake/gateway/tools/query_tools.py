@@ -416,7 +416,8 @@ def register_query_tools(mcp: FastMCP) -> None:
 
         「列出某项目/系统的全部需求」「按 module 或 source_doc 前缀圈定批次」
         「按 requirement_key 直查」用本工具，不要用检索工具反复试探再人工取
-        并集。条目不含正文；要看某条详情用 get_requirement_context。
+        并集。requirement_key/external_id/module/source_doc_prefix 精确查询优先
+        用本工具，不要靠语义检索试探。条目不含正文；详情用 get_requirement_context。
         """
         try:
             project_id, system_id = resolve_and_validate_scope(project_id, system_id)
