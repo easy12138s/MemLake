@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel, Field, computed_field
+from pydantic import Field, computed_field
 
 from mem_lake.config import get_settings
 from mem_lake.errors import UserInputError
@@ -43,6 +43,7 @@ from mem_lake.gateway.dependencies import (
 )
 from mem_lake.gateway.tools._shared import (
     READ_TOOL_ANNOTATIONS,
+    CompactOutputModel,
     get_lifespan_context,
     is_vector_degraded,
     resolve_and_validate_scope,
@@ -74,7 +75,7 @@ logger = logging.getLogger("mem_lake.gateway.tools.search")
 # ============================================================================
 
 
-class SearchItemOutput(BaseModel):
+class SearchItemOutput(CompactOutputModel):
     """单个检索结果项（content 为前 200 字摘要；source=引擎；score/vector_score=相似度）。"""
 
     node_id: uuid.UUID = Field(description="节点 ID")
@@ -95,7 +96,7 @@ class SearchItemOutput(BaseModel):
     tags: list[str] = Field(default=[], description="标签")
 
 
-class HybridSearchOutput(BaseModel):
+class HybridSearchOutput(CompactOutputModel):
     """search_similar_requirements / search_code_snippets 出参。
 
     出参仅保留调用方决策所需字段：query（原始查询）、fused（融合精排结果）、
@@ -135,7 +136,7 @@ class HybridSearchOutput(BaseModel):
         return len(self.fused)
 
 
-class ImpactScopeOutput(BaseModel):
+class ImpactScopeOutput(CompactOutputModel):
     """analyze_impact_scope 出参。"""
 
     requirement_id: uuid.UUID = Field(description="需求节点 ID")
@@ -159,7 +160,7 @@ class ImpactScopeOutput(BaseModel):
     )
 
 
-class ConflictCheckOutput(BaseModel):
+class ConflictCheckOutput(CompactOutputModel):
     """check_requirement_conflicts 出参。"""
 
     requirement_id: uuid.UUID = Field(description="被检测的需求节点 ID")
@@ -179,7 +180,7 @@ class ConflictCheckOutput(BaseModel):
     )
 
 
-class KnowledgeNodeOutput(BaseModel):
+class KnowledgeNodeOutput(CompactOutputModel):
     """知识节点列表项。"""
 
     node_id: uuid.UUID = Field(description="节点 ID")
@@ -192,7 +193,7 @@ class KnowledgeNodeOutput(BaseModel):
     tags: list[str] = Field(default=[], description="标签数组")
 
 
-class ListKnowledgeOutput(BaseModel):
+class ListKnowledgeOutput(CompactOutputModel):
     """list_knowledge 出参。"""
 
     project_id: uuid.UUID = Field(description="项目 ID")

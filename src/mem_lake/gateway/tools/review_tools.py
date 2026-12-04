@@ -21,7 +21,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from fastmcp import FastMCP
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from mem_lake.approval.models import (
     ApprovalBatch,
@@ -60,6 +60,7 @@ from mem_lake.gateway.tools._shared import (
     NON_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS,
     READ_TOOL_ANNOTATIONS,
     ApprovalResultOutput,
+    CompactOutputModel,
     _safe_enqueue_embed,
     ensure_utc,
     get_lifespan_context,
@@ -80,7 +81,7 @@ logger = logging.getLogger("mem_lake.gateway.tools.review")
 # ============================================================================
 
 
-class PendingBatchItem(BaseModel):
+class PendingBatchItem(CompactOutputModel):
     """待审批批次列表项。"""
 
     batch_id: uuid.UUID = Field(description="批次 ID")
@@ -102,14 +103,14 @@ class PendingBatchItem(BaseModel):
     )
 
 
-class ReviewPendingListOutput(BaseModel):
+class ReviewPendingListOutput(CompactOutputModel):
     """review_pending_list 工具出参。"""
 
     batches: list[PendingBatchItem] = Field(description="批次列表")
     total: int = Field(description="返回数量（非总数）")
 
 
-class SubmissionItemResult(BaseModel):  # type: ignore[misc]
+class SubmissionItemResult(CompactOutputModel):  # type: ignore[misc]
     """review_submission 单批次处理结果。"""
 
     batch_id: uuid.UUID
@@ -121,7 +122,7 @@ class SubmissionItemResult(BaseModel):  # type: ignore[misc]
     error: str | None = None
 
 
-class ReviewSubmissionOutput(BaseModel):  # type: ignore[misc]
+class ReviewSubmissionOutput(CompactOutputModel):  # type: ignore[misc]
     """review_submission 批量处理出参（逐批次结果）。"""
 
     submission_id: uuid.UUID
@@ -139,7 +140,7 @@ class ReviewSubmissionOutput(BaseModel):  # type: ignore[misc]
     )
 
 
-class SubmissionBatchItem(BaseModel):  # type: ignore[misc]
+class SubmissionBatchItem(CompactOutputModel):  # type: ignore[misc]
     """get_submission 时间线条目。"""
 
     batch_id: uuid.UUID
@@ -154,7 +155,7 @@ class SubmissionBatchItem(BaseModel):  # type: ignore[misc]
     item_count: int
 
 
-class SubmissionDetailOutput(BaseModel):  # type: ignore[misc]
+class SubmissionDetailOutput(CompactOutputModel):  # type: ignore[misc]
     """get_submission 出参：一个 submission 下全部批次时间线。"""
 
     submission_id: uuid.UUID
@@ -163,7 +164,7 @@ class SubmissionDetailOutput(BaseModel):  # type: ignore[misc]
     batches: list[SubmissionBatchItem]
 
 
-class ApprovalItemOutput(BaseModel):
+class ApprovalItemOutput(CompactOutputModel):
     """审批项详情。"""
 
     seq: int = Field(description="序号")
@@ -176,7 +177,7 @@ class ApprovalItemOutput(BaseModel):
     )
 
 
-class ReviewBatchDetailOutput(BaseModel):
+class ReviewBatchDetailOutput(CompactOutputModel):
     """review_batch_detail 工具出参。"""
 
     batch_id: uuid.UUID = Field(description="批次 ID")
@@ -199,7 +200,7 @@ class ReviewBatchDetailOutput(BaseModel):
     items: list[ApprovalItemOutput] = Field(description="审批项列表")
 
 
-class AutoProcessOutput(BaseModel):
+class AutoProcessOutput(CompactOutputModel):
     """review_auto_process 工具出参。
 
     为 Admin Agent 设计：无冲突时 decision=auto_approved 且批次已写入图谱，

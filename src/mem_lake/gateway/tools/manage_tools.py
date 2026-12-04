@@ -23,7 +23,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Literal, Sequence
 
 from fastmcp import FastMCP
-from pydantic import BaseModel, Field
+from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mem_lake.approval.validation import PayloadValidationError
@@ -68,6 +68,7 @@ from mem_lake.gateway.tools._shared import (
     NON_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS,
     READ_TOOL_ANNOTATIONS,
     WRITE_TOOL_ANNOTATIONS,
+    CompactOutputModel,
     StrictInputModel,
     _safe_enqueue_embed,
     ensure_utc,
@@ -99,7 +100,7 @@ logger = logging.getLogger("mem_lake.gateway.tools.manage")
 # ============================================================================
 
 
-class AccessKeyOutput(BaseModel):
+class AccessKeyOutput(CompactOutputModel):
     """Access Key 信息（不含 hash）。"""
 
     key_id: uuid.UUID = Field(description="Access Key ID")
@@ -120,21 +121,21 @@ class AccessKeyOutput(BaseModel):
     revoked_at: datetime | None = Field(default=None, description="吊销时间")
 
 
-class RevokeAccessKeyOutput(BaseModel):
+class RevokeAccessKeyOutput(CompactOutputModel):
     """revoke_access_key 工具出参。"""
 
     key_id: uuid.UUID = Field(description="被吊销的 Access Key ID")
     status: str = Field(description="状态：revoked")
 
 
-class AccessKeyListOutput(BaseModel):
+class AccessKeyListOutput(CompactOutputModel):
     """列表型 Access Key 工具的具名出参（统一出参形态，便于分页/元信息扩展）。"""
 
     items: list[AccessKeyOutput] = Field(description="Access Key 列表")
     total: int = Field(description="列表项总数（= len(items)）")
 
 
-class CreateAccessKeyOutput(BaseModel):
+class CreateAccessKeyOutput(CompactOutputModel):
     """create / rotate 操作出参（含明文，仅返回一次）。"""
 
     key_id: uuid.UUID = Field(description="Access Key ID")
@@ -237,7 +238,7 @@ class ProjectProfileInput(StrictInputModel):
     )
 
 
-class ManageProjectProfileOutput(BaseModel):
+class ManageProjectProfileOutput(CompactOutputModel):
     """manage_project_profile 工具出参。"""
 
     project_id: uuid.UUID = Field(
@@ -302,7 +303,7 @@ def _normalize_uuid_list(
     return result
 
 
-class ReindexOutput(BaseModel):
+class ReindexOutput(CompactOutputModel):
     """reindex_project_vectors 工具出参。"""
 
     project_id: uuid.UUID = Field(description="项目 ID")
@@ -311,7 +312,7 @@ class ReindexOutput(BaseModel):
     status: str = Field(description="任务状态：pending/running/done/failed")
 
 
-class ReindexStatusOutput(BaseModel):
+class ReindexStatusOutput(CompactOutputModel):
     """get_reindex_status 工具出参。"""
 
     task_id: uuid.UUID = Field(description="任务 ID")
@@ -333,7 +334,7 @@ class ReindexStatusOutput(BaseModel):
 # ============================================================================
 
 
-class ManageSystemOutput(BaseModel):
+class ManageSystemOutput(CompactOutputModel):
     """manage_system 工具出参。"""
 
     action: str = Field(

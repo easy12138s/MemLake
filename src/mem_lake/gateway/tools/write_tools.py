@@ -23,7 +23,7 @@ import uuid
 from typing import Any, cast
 
 from fastmcp import FastMCP
-from pydantic import BaseModel, Field, model_validator
+from pydantic import Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,6 +52,7 @@ from mem_lake.gateway.tools._batch_dedupe import DedupeEntry, find_duplicates
 from mem_lake.gateway.tools._shared import (
     READ_TOOL_ANNOTATIONS,
     WRITE_TOOL_ANNOTATIONS,
+    CompactOutputModel,
     StrictInputModel,
     WriteToolOutput,
     _safe_enqueue_embed,
@@ -232,7 +233,7 @@ class BatchRequirementInput(StrictInputModel):
     )
 
 
-class BatchPublishItemOutput(BaseModel):  # type: ignore[misc]
+class BatchPublishItemOutput(CompactOutputModel):  # type: ignore[misc]
     """批量发布单条结果（成功或失败均返回，便于 PM 对账）。"""
 
     client_ref: str
@@ -246,7 +247,7 @@ class BatchPublishItemOutput(BaseModel):  # type: ignore[misc]
     error: str | None = None
 
 
-class PublishRequirementsOutput(BaseModel):  # type: ignore[misc]
+class PublishRequirementsOutput(CompactOutputModel):  # type: ignore[misc]
     """批量发布出参：同一 submission_id 下每条需求一个审批批次。"""
 
     submission_id: uuid.UUID
@@ -254,7 +255,7 @@ class PublishRequirementsOutput(BaseModel):  # type: ignore[misc]
     warnings: list[str] = Field(default=[], description="非阻断性提示（如查重降级）")
 
 
-class ValidateRequirementItemOutput(BaseModel):  # type: ignore[misc]
+class ValidateRequirementItemOutput(CompactOutputModel):  # type: ignore[misc]
     """dry-run 单条预检结果。"""
 
     client_ref: str
@@ -269,7 +270,7 @@ class ValidateRequirementItemOutput(BaseModel):  # type: ignore[misc]
     degraded_reason: str | None = None
 
 
-class ValidateRequirementsOutput(BaseModel):  # type: ignore[misc]
+class ValidateRequirementsOutput(CompactOutputModel):  # type: ignore[misc]
     """validate_requirements 出参（不产生任何批次）。"""
 
     items: list[ValidateRequirementItemOutput]

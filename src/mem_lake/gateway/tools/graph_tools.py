@@ -17,7 +17,7 @@ import uuid
 from typing import Any
 
 from fastmcp import FastMCP
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from mem_lake.approval.service import PayloadValidationError, submit_batch
 from mem_lake.gateway.dependencies import (
@@ -28,6 +28,7 @@ from mem_lake.gateway.dependencies import (
 from mem_lake.gateway.tools._shared import (
     READ_TOOL_ANNOTATIONS,
     WRITE_TOOL_ANNOTATIONS,
+    CompactOutputModel,
     get_lifespan_context,
     to_tool_error,
 )
@@ -53,7 +54,7 @@ RULE_EDGE_BATCH_TYPE = "generate_rule_edges"
 # ============================================================================
 
 
-class GraphStatsOutput(BaseModel):
+class GraphStatsOutput(CompactOutputModel):
     """get_graph_stats 工具出参。"""
 
     nodes_by_type: dict[str, int] = Field(description="节点数按 type（label）分布")
@@ -66,7 +67,7 @@ class GraphStatsOutput(BaseModel):
     )
 
 
-class GraphQualityReportOutput(BaseModel):
+class GraphQualityReportOutput(CompactOutputModel):
     """get_graph_quality_report 工具出参。"""
 
     total_nodes: int = Field(description="节点总数")
@@ -79,7 +80,7 @@ class GraphQualityReportOutput(BaseModel):
     connected_components: int = Field(description="连通分量数")
 
 
-class RuleEdgeMatch(BaseModel):
+class RuleEdgeMatch(CompactOutputModel):
     """规则边生成匹配详情。"""
 
     source: uuid.UUID = Field(description="源节点 ID（CodeSnippet）")
@@ -89,7 +90,7 @@ class RuleEdgeMatch(BaseModel):
     module: str = Field(description="命中的 Requirement.module 属性")
 
 
-class RuleEdgeOutput(BaseModel):
+class RuleEdgeOutput(CompactOutputModel):
     """generate_rule_edges 工具出参。"""
 
     rule: str = Field(description="使用的规则名")

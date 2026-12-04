@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel, Field
+from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,6 +43,7 @@ from mem_lake.gateway.dependencies import (
 )
 from mem_lake.gateway.tools._shared import (
     READ_TOOL_ANNOTATIONS,
+    CompactOutputModel,
     get_lifespan_context,
     resolve_and_validate_scope,
     to_tool_error,
@@ -72,7 +73,7 @@ logger = logging.getLogger("mem_lake.gateway.tools.query")
 # ============================================================================
 
 
-class ProjectInfo(BaseModel):
+class ProjectInfo(CompactOutputModel):
     """项目摘要（name/description/updated_at 为 None=scope 内但尚未建画像）。"""
 
     project_id: uuid.UUID = Field(description="项目 ID")
@@ -104,7 +105,7 @@ class ProjectInfo(BaseModel):
     )
 
 
-class VisibleSystemInfo(BaseModel):
+class VisibleSystemInfo(CompactOutputModel):
     """可见 system 摘要。"""
 
     system_id: str = Field(description="ID")
@@ -112,7 +113,7 @@ class VisibleSystemInfo(BaseModel):
     code: str | None = Field(default=None, description="code（可空）")
 
 
-class RequirementListItem(BaseModel):
+class RequirementListItem(CompactOutputModel):
     """list_requirements 返回单元（条目不含正文，详情走 get_requirement_context）。"""
 
     node_id: uuid.UUID = Field(description="节点 ID")
@@ -130,7 +131,7 @@ class RequirementListItem(BaseModel):
     )
 
 
-class ListRequirementsOutput(BaseModel):
+class ListRequirementsOutput(CompactOutputModel):
     """list_requirements 工具出参。"""
 
     total: int = Field(description="命中总数（跨页不变，非本页条数）")
@@ -139,7 +140,7 @@ class ListRequirementsOutput(BaseModel):
     items: list[RequirementListItem] = Field(description="需求条目列表")
 
 
-class RequirementGraphNode(BaseModel):  # type: ignore[misc]
+class RequirementGraphNode(CompactOutputModel):  # type: ignore[misc]
     """需求关系图节点。"""
 
     node_id: uuid.UUID
@@ -150,7 +151,7 @@ class RequirementGraphNode(BaseModel):  # type: ignore[misc]
     status: str | None = None
 
 
-class RequirementGraphEdge(BaseModel):  # type: ignore[misc]
+class RequirementGraphEdge(CompactOutputModel):  # type: ignore[misc]
     """需求关系图有向边。"""
 
     source: uuid.UUID
@@ -158,7 +159,7 @@ class RequirementGraphEdge(BaseModel):  # type: ignore[misc]
     edge_type: str
 
 
-class RequirementGraphOutput(BaseModel):  # type: ignore[misc]
+class RequirementGraphOutput(CompactOutputModel):  # type: ignore[misc]
     """需求关系图出参（仅需求-需求边，供批量录入后校验）。"""
 
     total: int
@@ -166,7 +167,7 @@ class RequirementGraphOutput(BaseModel):  # type: ignore[misc]
     edges: list[RequirementGraphEdge]
 
 
-class ScopeMeta(BaseModel):
+class ScopeMeta(CompactOutputModel):
     """key 可见范围自证信息（include_scope_meta=true 时返回）。"""
 
     scope_type: str = Field(description="范围类型：all（admin 不受限）/ scoped（受限）")
@@ -183,7 +184,7 @@ class ScopeMeta(BaseModel):
     )
 
 
-class GetProjectInfoOutput(BaseModel):
+class GetProjectInfoOutput(CompactOutputModel):
     """get_project_info 工具出参。"""
 
     hint: str | None = Field(
@@ -207,7 +208,7 @@ class GetProjectInfoOutput(BaseModel):
     )
 
 
-class RelatedNodeOutput(BaseModel):
+class RelatedNodeOutput(CompactOutputModel):
     """关联节点项。
 
     edge_type 为从需求节点到该关联节点的路径边类型列表（每一跳一个），
@@ -248,7 +249,7 @@ def _to_related_node_output(r: Any) -> RelatedNodeOutput:
     )
 
 
-class NodeInfoOutput(BaseModel):  # type: ignore[misc]  # 与文件内其他 Output 模型同源的 follow-imports=skip 噪音
+class NodeInfoOutput(CompactOutputModel):  # type: ignore[misc]  # 与文件内其他 Output 模型同源的 follow-imports=skip 噪音
     """get_node_info 工具出参（按 node_id 反查归属，ISSUE-14）。"""
 
     node_id: uuid.UUID = Field(description="查询的节点 ID")
@@ -273,7 +274,7 @@ class NodeInfoOutput(BaseModel):  # type: ignore[misc]  # 与文件内其他 Out
     )
 
 
-class RequirementContextOutput(BaseModel):
+class RequirementContextOutput(CompactOutputModel):
     """get_requirement_context 工具出参。"""
 
     requirement_id: uuid.UUID = Field(description="需求节点 ID")
@@ -286,7 +287,7 @@ class RequirementContextOutput(BaseModel):
     total: int = Field(description="关联节点数量")
 
 
-class AuditLogItemOutput(BaseModel):
+class AuditLogItemOutput(CompactOutputModel):
     """审计日志项。"""
 
     log_id: uuid.UUID = Field(description="日志 ID")
@@ -310,7 +311,7 @@ class AuditLogItemOutput(BaseModel):
     created_at: Any = Field(description="操作时间（ISO 8601）")
 
 
-class QueryAuditLogOutput(BaseModel):
+class QueryAuditLogOutput(CompactOutputModel):
     """query_audit_log 工具出参。"""
 
     logs: list[AuditLogItemOutput] = Field(description="审计日志列表")
@@ -813,6 +814,7 @@ def _to_project_info(node: KnowledgeNode, include_profile: bool = False) -> Proj
         tags=node.tags or [],
         updated_at=node.created_at.isoformat() if node.created_at else None,
         profile=props if include_profile else None,
+        has_profile=True,
     )
 
 

@@ -11,14 +11,14 @@ from typing import Literal
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from mem_lake.gateway.dependencies import get_current_role
 from mem_lake.gateway.skills_store import SkillDocError, read_skill_doc
-from mem_lake.gateway.tools._shared import READ_TOOL_ANNOTATIONS
+from mem_lake.gateway.tools._shared import READ_TOOL_ANNOTATIONS, CompactOutputModel
 
 
-class SkillDocOutput(BaseModel):  # type: ignore[misc]
+class SkillDocOutput(CompactOutputModel):  # type: ignore[misc]
     """get_skill 出参：技能文档内容与自证信息。"""
 
     role: str

@@ -1,0 +1,122 @@
+"""MCP 出参紧凑序列化契约（无 DB）。"""
+
+import json
+import uuid
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+from fastmcp import Client, FastMCP
+from pydantic import TypeAdapter
+
+from mem_lake.gateway.tools._shared import WriteToolOutput
+from mem_lake.gateway.tools.query_tools import (
+    GetProjectInfoOutput,
+    RequirementListItem,
+    _to_project_info,
+)
+from mem_lake.gateway.tools.search_tools import HybridSearchOutput, SearchItemOutput
+
+
+def _dump(model):
+    return TypeAdapter(type(model)).dump_python(model, mode="json")
+
+
+def test_requirement_list_item_serializes_only_explicit_fields():
+    item = RequirementListItem(node_id=uuid.uuid4(), title="仅保留标识")
+
+    assert set(_dump(item)) == {"node_id", "title"}
+
+
+def test_strict_write_omits_inapplicable_null_fields():
+    out = WriteToolOutput(
+        batch_id=uuid.uuid4(),
+        status="pending_review",
+        submitted_at=datetime.now(timezone.utc),
+        item_count=1,
+        mode="strict",
+    )
+
+    dumped = _dump(out)
+
+    assert dumped["status"] == "pending_review"
+    assert dumped["mode"] == "strict"
+    assert dumped["item_count"] == 1
+    assert "decision" not in dumped
+    assert "conflict_hint" not in dumped
+    assert "created" not in dumped
+    assert "affected" not in dumped
+
+
+def test_search_output_preserves_computed_required_and_explicit_false_values():
+    item = SearchItemOutput(
+        node_id=uuid.uuid4(),
+        title="纯全文命中",
+        content="摘要",
+        node_type="Requirement",
+        score=None,
+        vector_ready=False,
+        source="fulltext",
+    )
+    out = HybridSearchOutput(
+        query="查询",
+        fused=[item],
+        candidates_total=0,
+        truncated=False,
+        degraded=False,
+    )
+
+    dumped = _dump(out)
+
+    assert dumped["returned"] == 1
+    assert dumped["fused"][0]["score"] is None
+    assert dumped["fused"][0]["vector_ready"] is False
+    assert dumped["candidates_total"] == 0
+    assert dumped["truncated"] is False
+    assert dumped["degraded"] is False
+    assert "degraded_reason" not in dumped
+    assert "vector_score" not in dumped["fused"][0]
+
+
+def test_project_info_keeps_assigned_system_meta_and_has_profile():
+    project_id = uuid.uuid4()
+    node = SimpleNamespace(
+        project_id=project_id,
+        properties={"name": "项目"},
+        title="项目",
+        content="描述",
+        tags=[],
+        created_at=datetime.now(timezone.utc),
+    )
+    project = _to_project_info(node)
+    project.system_ids = ["sys-1"]
+    project.system_names = ["系统"]
+    project.system_codes = [None]
+    out = GetProjectInfoOutput(action="get", project=project)
+
+    dumped = _dump(out)
+
+    assert dumped["project"]["has_profile"] is True
+    assert dumped["project"]["system_ids"] == ["sys-1"]
+    assert dumped["project"]["system_names"] == ["系统"]
+    assert dumped["project"]["system_codes"] == [None]
+    assert "profile" not in dumped["project"]
+    assert "projects" not in dumped
+    assert "scope" not in dumped
+
+
+@pytest.mark.asyncio
+async def test_fastmcp_structured_and_text_results_are_both_compact():
+    mcp = FastMCP(name="compact-test")
+
+    @mcp.tool
+    def compact_item() -> RequirementListItem:
+        return RequirementListItem(node_id=uuid.UUID(int=1), title="仅保留标识")
+
+    async with Client(mcp) as client:
+        result = await client.call_tool("compact_item", {})
+
+    assert result.structured_content is not None
+    assert set(result.structured_content) == {"node_id", "title"}
+    text = "".join(getattr(block, "text", "") for block in result.content)
+    assert set(json.loads(text)) == {"node_id", "title"}

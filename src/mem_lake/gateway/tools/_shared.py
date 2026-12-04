@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_context
 from mcp_types import ToolAnnotations
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 from mem_lake.approval.models import (
     ApprovalBatch,
@@ -60,10 +60,37 @@ class StrictInputModel(BaseModel):
     （如把 relations 放进 artifacts）。Pydantic 默认静默忽略未知字段，
     会导致整段数据无声丢失且调用方毫无感知——比报错更危险。
     输入模型统一继承本基类，未知字段直接校验失败，让调用方立即纠正。
-    （输出模型仍用普通 BaseModel，服务端自控无此风险。）
+    输出模型使用 CompactOutputModel，输入/输出契约分别处理。
     """
 
     model_config = ConfigDict(extra="forbid")
+
+
+class CompactOutputModel(BaseModel):
+    """MCP 出参基类：省略未设置的 optional 与无意义 null。
+
+    required（包括 required nullable）、computed field 始终保留；显式传入的
+    false/0/空集合也保留，避免误删 degraded/vector_ready/candidates_total 等诊断。
+    """
+
+    @model_serializer(mode="wrap")
+    def _serialize_compact(self, handler):
+        data = handler(self)
+        if not isinstance(data, dict):
+            return data
+        model_type = type(self)
+        required = {
+            name for name, field in model_type.model_fields.items() if field.is_required()
+        }
+        computed = set(model_type.model_computed_fields)
+        explicit = self.model_fields_set
+        return {
+            key: value
+            for key, value in data.items()
+            if key in required
+            or key in computed
+            or (key in explicit and value is not None)
+        }
 
 
 # ============================================================================
@@ -116,7 +143,7 @@ def resolve_write_mode(*, key_lax_mode: bool, lax_enabled: bool) -> str:
     return "lax" if lax_enabled else "lax_global_off"
 
 
-class WriteToolOutput(BaseModel):
+class WriteToolOutput(CompactOutputModel):
     """写工具统一出参（publish_requirement/update_requirement_relations/submit_dev_artifacts）。
 
     所有写工具产生审批批次。严格模式（默认）返回 status=pending_review，Agent 据此知道
@@ -216,7 +243,7 @@ class WriteToolOutput(BaseModel):
         )
 
 
-class ApprovalResultOutput(BaseModel):
+class ApprovalResultOutput(CompactOutputModel):
     """审批结果出参（review_approve/review_reject）。"""
 
     batch_id: uuid.UUID = Field(description="审批批次 ID")
