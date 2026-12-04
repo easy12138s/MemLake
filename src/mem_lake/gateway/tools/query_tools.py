@@ -284,7 +284,9 @@ class RequirementContextOutput(CompactOutputModel):
     related_nodes: list[RelatedNodeOutput] = Field(
         default=[], description="关联节点列表（无严格排序，depth 字段标注跳数）"
     )
-    total: int = Field(description="关联节点数量")
+    total: int = Field(description="截断前关联节点总数")
+    returned: int = Field(default=0, description="本次实际返回关联节点数")
+    has_more: bool = Field(default=False, description="是否还有未返回的关联节点")
 
 
 class AuditLogItemOutput(CompactOutputModel):
@@ -315,7 +317,9 @@ class QueryAuditLogOutput(CompactOutputModel):
     """query_audit_log 工具出参。"""
 
     logs: list[AuditLogItemOutput] = Field(description="审计日志列表")
-    total: int = Field(description="返回数量（非总数）")
+    total: int = Field(description="返回数量（非总数；兼容字段，等同 returned）")
+    returned: int = Field(default=0, description="本页实际返回日志数")
+    has_more: bool = Field(default=False, description="offset 后是否还有下一页")
     limit: int = Field(description="当前分页上限")
     offset: int = Field(description="当前分页偏移")
 
@@ -565,6 +569,7 @@ def register_query_tools(mcp: FastMCP) -> None:
             default=2,
             description="关系链遍历深度（1=直接关联，2=间接关联，最大 5）",
         ),
+        limit: int = Field(default=50, description="最多返回关联节点数（1~200）"),
     ) -> RequirementContextOutput:
         """查询需求上下文（关联的代码/方案/意图/踩坑节点）。
 
@@ -575,6 +580,7 @@ def register_query_tools(mcp: FastMCP) -> None:
         try:
             if not 1 <= depth <= 5:
                 raise UserInputError("depth 必须在 1~5 之间")
+            limit = max(1, min(int(limit), 200))
 
             lifespan_ctx = get_lifespan_context()
 
@@ -620,12 +626,16 @@ def register_query_tools(mcp: FastMCP) -> None:
                 )
 
                 related = [_to_related_node_output(r) for r in results]
+                total = len(related)
+                returned = min(total, limit)
 
                 return RequirementContextOutput(
                     requirement_id=requirement_id,
                     requirement=requirement_dict,
-                    related_nodes=related,
-                    total=len(related),
+                    related_nodes=related[:limit],
+                    total=total,
+                    returned=returned,
+                    has_more=total > limit,
                 )
         except (NodeNotFoundError, ValueError) as e:
             raise to_tool_error(e) from e
@@ -735,9 +745,11 @@ def register_query_tools(mcp: FastMCP) -> None:
                     project_id=project_id,
                     start_time=start_time,
                     end_time=end_time,
-                    limit=limit,
+                    limit=limit + 1,
                     offset=offset,
                 )
+                has_more = len(logs) > limit
+                logs = logs[:limit]
                 actor_names = await _resolve_actor_names(
                     session, {log.actor for log in logs}
                 )
@@ -747,6 +759,8 @@ def register_query_tools(mcp: FastMCP) -> None:
                         for log in logs
                     ],
                     total=len(logs),
+                    returned=len(logs),
+                    has_more=has_more,
                     limit=limit,
                     offset=offset,
                 )

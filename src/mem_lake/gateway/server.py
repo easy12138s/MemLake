@@ -22,6 +22,7 @@ from mem_lake.gateway.middleware import (
     AuditLogMiddleware,
     RateLimitMiddleware,
     RBACMiddleware,
+    ToolSchemaCompactionMiddleware,
 )
 from mem_lake.knowledge.age_store import get_graph_store
 from mem_lake.search.vector import VectorSearcher
@@ -206,13 +207,15 @@ def create_mcp_server() -> FastMCP:
         cache_ttl=300,
         cache_scope="private",
         # auth 不设：AccessKeyAuthMiddleware 负责 X-MCP-Key 认证 + 设置 scope["user"]
-        # 顺序：Auth(on_request) → RateLimit → Audit → RBAC。
+        # 顺序：Auth(on_request) → RateLimit → Audit → SchemaCompaction → RBAC。
         # RateLimit 先挡住高频请求，Audit 包住 RBAC 以记录授权拒绝；
+        # SchemaCompaction 只压缩 outputSchema，RBAC 最后按角色裁剪工具面。
         # 未认证拒绝不逐条写审计（认证层已记安全事件），避免拒绝请求刷爆审计表。
         middleware=[
             AccessKeyAuthMiddleware(),
             RateLimitMiddleware(),
             AuditLogMiddleware(),
+            ToolSchemaCompactionMiddleware(),
             RBACMiddleware(),
         ],
         lifespan=app_lifespan,

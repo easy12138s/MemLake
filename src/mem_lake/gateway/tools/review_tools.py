@@ -107,7 +107,9 @@ class ReviewPendingListOutput(CompactOutputModel):
     """review_pending_list 工具出参。"""
 
     batches: list[PendingBatchItem] = Field(description="批次列表")
-    total: int = Field(description="返回数量（非总数）")
+    total: int = Field(description="返回数量（非总数；兼容字段，等同 returned）")
+    returned: int = Field(default=0, description="本页实际返回批次数")
+    has_more: bool = Field(default=False, description="offset 后是否还有下一页")
 
 
 class SubmissionItemResult(CompactOutputModel):  # type: ignore[misc]
@@ -411,11 +413,16 @@ def register_review_tools(mcp: FastMCP) -> None:
                     session,
                     project_id=project_id,
                     submission_id=submission_id,
-                    limit=limit,
+                    limit=limit + 1,
                     offset=offset,
                 )
-                items = [_to_pending_batch_item(b) for b in batches]
-                return ReviewPendingListOutput(batches=items, total=len(items))
+                items = [_to_pending_batch_item(b) for b in batches[:limit]]
+                return ReviewPendingListOutput(
+                    batches=items,
+                    total=len(items),
+                    returned=len(items),
+                    has_more=len(batches) > limit,
+                )
         except Exception as e:
             raise to_tool_error(e) from e
 

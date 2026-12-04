@@ -229,6 +229,54 @@ class AccessKeyAuthMiddleware(Middleware):
         return await call_next(context)
 
 
+def _compact_schema_value(value: Any, max_description_length: int) -> Any:
+    """递归压缩 outputSchema 的长描述与空 default，保留类型和约束。"""
+    if isinstance(value, list):
+        return [_compact_schema_value(item, max_description_length) for item in value]
+    if not isinstance(value, dict):
+        return value
+    compacted = {}
+    for key, item in value.items():
+        if key == "default" and (item is None or item == [] or item == {}):
+            continue
+        if key == "description" and isinstance(item, str):
+            text = " ".join(item.split())
+            if len(text) > max_description_length:
+                text = text[: max(1, max_description_length - 1)].rstrip() + "…"
+            compacted[key] = text
+        else:
+            compacted[key] = _compact_schema_value(item, max_description_length)
+    return compacted
+
+
+class ToolSchemaCompactionMiddleware(Middleware):
+    """压缩 tools/list 的 outputSchema，不改变 inputSchema 或运行时校验。"""
+
+    def __init__(self, max_description_length: int = 120) -> None:
+        self._max_description_length = max(16, max_description_length)
+
+    async def on_list_tools(
+        self, context: MiddlewareContext, call_next: Callable[..., Awaitable[Any]]
+    ) -> list[Any]:
+        tools = await call_next(context)
+        result = []
+        for tool in tools:
+            schema = getattr(tool, "output_schema", None)
+            if schema is None:
+                result.append(tool)
+                continue
+            result.append(
+                tool.model_copy(
+                    update={
+                        "output_schema": _compact_schema_value(
+                            schema, self._max_description_length
+                        )
+                    }
+                )
+            )
+        return result
+
+
 class RBACMiddleware(Middleware):
     """RBAC 鉴权中间件。
 

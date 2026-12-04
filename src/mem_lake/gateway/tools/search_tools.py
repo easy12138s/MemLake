@@ -80,7 +80,7 @@ class SearchItemOutput(CompactOutputModel):
 
     node_id: uuid.UUID = Field(description="节点 ID")
     title: str = Field(description="标题")
-    content: str = Field(description="摘要")
+    content: str = Field(default="", description="摘要（fields 未裁剪时返回）")
     node_type: str = Field(description="类型")
     score: float | None = Field(
         description="向量命中时为余弦分；纯全文命中时保留 RRF 分；非正确率"
@@ -91,9 +91,14 @@ class SearchItemOutput(CompactOutputModel):
         description="该节点是否已有向量（node_embedding 存在）；false 表示仍在后台补向量，"
         "此时 vector_score 为空属正常",
     )
-    source: str = Field(description="来源")
+    source: str = Field(default="", description="来源（fields 未裁剪时返回）")
     properties: dict[str, Any] = Field(default={}, description="属性")
     tags: list[str] = Field(default=[], description="标签")
+
+
+_SEARCH_ITEM_CORE_FIELDS = frozenset(
+    {"node_id", "title", "node_type", "score", "vector_ready"}
+)
 
 
 class HybridSearchOutput(CompactOutputModel):
@@ -157,6 +162,9 @@ class ImpactScopeOutput(CompactOutputModel):
     )
     pitfalls: list[dict[str, Any]] = Field(
         default=[], description="需求挂载的踩坑节点（described_by/references 链）"
+    )
+    truncated_sections: list[str] = Field(
+        default=[], description="因 max_items_per_section 被截断的分段名；空=未截断"
     )
 
 
@@ -273,6 +281,11 @@ def register_search_tools(mcp: FastMCP) -> None:
             description="标签语义扩展（embedding 近义召回），默认精确匹配；"
             "仅显式传 project_id 时生效（system 维度检索不扩展）",
         ),
+        fields: list[str] | None = Field(
+            default=None,
+            description="结果字段裁剪：node_id/title/node_type/score/vector_ready 恒回；"
+            "可选 content/vector_score/source/properties/tags，None=完整摘要",
+        ),
         match_mode: Literal["all", "any"] = Field(
             default="all",
             description="多词语义（全文引擎）：all=AND 全词命中（默认）/any=任一词命中即召回",
@@ -302,6 +315,7 @@ def register_search_tools(mcp: FastMCP) -> None:
                 tags_op=tags_op,
                 min_score=min_score,
                 semantic_tags=semantic_tags,
+                fields=tuple(fields) if fields is not None else None,
                 match_mode=match_mode,
             )
         except (SchemaValidationError, ValueError) as e:
@@ -334,6 +348,11 @@ def register_search_tools(mcp: FastMCP) -> None:
             default=False,
             description="标签语义扩展（embedding 近义召回），默认精确匹配；"
             "仅显式传 project_id 时生效（system 维度检索不扩展）",
+        ),
+        fields: list[str] | None = Field(
+            default=None,
+            description="结果字段裁剪：node_id/title/node_type/score/vector_ready 恒回；"
+            "可选 content/vector_score/source/properties/tags，None=完整摘要",
         ),
         match_mode: Literal["all", "any"] = Field(
             default="all",
@@ -378,6 +397,7 @@ def register_search_tools(mcp: FastMCP) -> None:
                 tags_op=tags_op,
                 min_score=min_score,
                 semantic_tags=semantic_tags,
+                fields=tuple(fields) if fields is not None else None,
                 match_mode=match_mode,
             )
         except (SchemaValidationError, ValueError) as e:
@@ -394,6 +414,9 @@ def register_search_tools(mcp: FastMCP) -> None:
         max_depth: int = Field(
             default=5, description="depends_on 依赖链遍历深度"
         ),
+        max_items_per_section: int = Field(
+            default=50, description="每个资产分段最多返回条数（1~200）"
+        ),
     ) -> ImpactScopeOutput:
         """图检索分析变更影响范围（需求→代码→方案→设计意图→踩坑）。
 
@@ -407,6 +430,7 @@ def register_search_tools(mcp: FastMCP) -> None:
         用途边界：本工具做**变更影响范围**遍历。若只想看某需求的**直接关联节点**，用 get_requirement_context。
         """
         try:
+            max_items_per_section = max(1, min(int(max_items_per_section), 200))
             lifespan_ctx = get_lifespan_context()
             role = get_current_role()
             project_scope = get_current_project_scope()
@@ -479,14 +503,29 @@ def register_search_tools(mcp: FastMCP) -> None:
                     requirement_id=requirement_id,
                     max_depth=max_depth,
                 )
+                sections = {
+                    "codes": _visible_section(result.get("codes", [])),
+                    "dependencies": _visible_section(result.get("dependencies", [])),
+                    "solutions": _visible_section(result.get("solutions", [])),
+                    "design_intents": _visible_section(
+                        result.get("design_intents", [])
+                    ),
+                    "pitfalls": _visible_section(result.get("pitfalls", [])),
+                }
+                truncated = [
+                    name
+                    for name, items in sections.items()
+                    if len(items) > max_items_per_section
+                ]
                 return ImpactScopeOutput(
                     requirement_id=requirement_id,
                     requirement=result.get("requirement"),
-                    codes=_visible_section(result.get("codes", [])),
-                    dependencies=_visible_section(result.get("dependencies", [])),
-                    solutions=_visible_section(result.get("solutions", [])),
-                    design_intents=_visible_section(result.get("design_intents", [])),
-                    pitfalls=_visible_section(result.get("pitfalls", [])),
+                    codes=sections["codes"][:max_items_per_section],
+                    dependencies=sections["dependencies"][:max_items_per_section],
+                    solutions=sections["solutions"][:max_items_per_section],
+                    design_intents=sections["design_intents"][:max_items_per_section],
+                    pitfalls=sections["pitfalls"][:max_items_per_section],
+                    truncated_sections=truncated,
                 )
         except Exception as e:
             raise to_tool_error(e) from e
@@ -724,6 +763,7 @@ async def _run_hybrid_search(
     tags_op: str = "all",
     min_score: float | None = None,
     semantic_tags: bool = False,
+    fields: tuple[str, ...] | None = None,
     match_mode: str = "all",
 ) -> HybridSearchOutput:
     """执行三引擎融合检索的共享辅助函数。
@@ -745,6 +785,13 @@ async def _run_hybrid_search(
     """
     lifespan_ctx = get_lifespan_context()
     top_n = max(1, min(int(top_n), 200))
+    if fields is not None:
+        unknown = set(fields) - set(SearchItemOutput.model_fields)
+        if unknown:
+            raise UserInputError(
+                f"非法 fields: {sorted(unknown)}；可选: "
+                f"{sorted(SearchItemOutput.model_fields)}"
+            )
 
     effective_tags = tags
     if semantic_tags and tags and project_id is not None:
@@ -831,6 +878,7 @@ async def _run_hybrid_search(
                 r,
                 vector_score_map.get(r.node_id),
                 r.node_id in vector_ready_ids,
+                fields=fields,
             )
             for r in fused_raw
         ],
@@ -846,20 +894,25 @@ def _to_search_item_output(
     result: SearchResult,
     vector_score: float | None = None,
     vector_ready: bool = False,
+    fields: tuple[str, ...] | None = None,
 ) -> SearchItemOutput:
-    """从 SearchResult 构造 SearchItemOutput。vector_score 用于 fused 结果附带余弦分。"""
-    return SearchItemOutput(
-        node_id=result.node_id,
-        title=result.title,
-        content=result.content,
-        node_type=result.node_type,
-        score=result.score,
-        vector_score=vector_score,
-        vector_ready=vector_ready,
-        source=result.source,
-        properties=result.properties,
-        tags=result.tags,
-    )
+    """构造检索项；fields 仅裁可选字段，标识与诊断核心字段恒回。"""
+    payload = {
+        "node_id": result.node_id,
+        "title": result.title,
+        "content": result.content,
+        "node_type": result.node_type,
+        "score": result.score,
+        "vector_score": vector_score,
+        "vector_ready": vector_ready,
+        "source": result.source,
+        "properties": result.properties,
+        "tags": result.tags,
+    }
+    if fields is not None:
+        keep = _SEARCH_ITEM_CORE_FIELDS | set(fields)
+        payload = {key: value for key, value in payload.items() if key in keep}
+    return SearchItemOutput(**payload)
 
 
 def _to_knowledge_node_output(node: "KnowledgeNode") -> KnowledgeNodeOutput:
