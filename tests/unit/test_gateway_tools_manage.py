@@ -239,6 +239,18 @@ class TestProjectMustHaveProfile:
 
 
 
+def test_scope_normalization_preserves_read_only_and_defaults_legacy_keys():
+    from mem_lake.auth.service import _norm_scope
+
+    legacy = _norm_scope({"systems": ["s1"], "projects": ["p1"]})
+    read_only = _norm_scope(
+        {"systems": ["s1"], "projects": ["p1"], "read_only": True}
+    )
+
+    assert legacy == {"systems": ["s1"], "projects": ["p1"], "read_only": False}
+    assert read_only["read_only"] is True
+
+
 def test_user_hint_schema_points_to_mcp_resource():
     from mem_lake.gateway.tools.manage_tools import CreateAccessKeyOutput
 

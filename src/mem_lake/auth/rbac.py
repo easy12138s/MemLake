@@ -34,15 +34,19 @@ COMMON_READ_TOOLS: frozenset[str] = frozenset({
     "get_skill",
 })
 
-# PM 额外查询面：冲突排查、提交时间线、需求关系图
+# 只读 Key 的统一工具面：需求与研发资产都可检索，不包含任何写/审批/治理工具。
+READ_ONLY_TOOLS: frozenset[str] = COMMON_READ_TOOLS | {"search_code_snippets"}
+
+# PM 额外查询面：研发资产检索、冲突排查、提交时间线、需求关系图
 PM_READ_TOOLS: frozenset[str] = COMMON_READ_TOOLS | {
+    "search_code_snippets",
     "check_requirement_conflicts",
     "get_submission",
     "get_requirement_graph",
 }
 
-# Dev 额外查询面：研发资产检索
-DEV_READ_TOOLS: frozenset[str] = COMMON_READ_TOOLS | {"search_code_snippets"}
+# Dev 的查询面与只读 Key 相同；写工具另按角色叠加
+DEV_READ_TOOLS: frozenset[str] = READ_ONLY_TOOLS
 
 # admin 的查询面覆盖 PM 与 Dev（治理需要看得到），但不含任何写入
 ADMIN_READ_TOOLS: frozenset[str] = PM_READ_TOOLS | DEV_READ_TOOLS
@@ -113,16 +117,16 @@ ROLE_TOOLSET: dict[str, frozenset[str]] = {
 VALID_ROLES: frozenset[str] = frozenset(ROLE_TOOLSET.keys())
 
 
-def get_tools_for_role(role: str) -> frozenset[str]:
-    """返回指定角色绑定的工具集。非法角色抛 ValueError。"""
+def get_tools_for_role(role: str, read_only: bool = False) -> frozenset[str]:
+    """返回角色工具集；read_only=True 时统一收敛为 8 个共享读工具。"""
     if role not in ROLE_TOOLSET:
         raise ValueError(f"非法角色: {role}，合法角色: {VALID_ROLES}")
-    return ROLE_TOOLSET[role]
+    return READ_ONLY_TOOLS if read_only else ROLE_TOOLSET[role]
 
 
-def has_tool_access(role: str, tool_name: str) -> bool:
-    """校验角色是否有权访问指定工具。"""
-    return tool_name in get_tools_for_role(role)
+def has_tool_access(role: str, tool_name: str, read_only: bool = False) -> bool:
+    """校验角色与 read_only 工具面是否有权访问指定工具。"""
+    return tool_name in get_tools_for_role(role, read_only=read_only)
 
 
 def validate_role(role: str) -> bool:

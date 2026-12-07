@@ -57,11 +57,8 @@ async def get_access_key_by_id(
     return result.scalar_one_or_none()
 
 
-def _norm_scope(value: Any) -> dict[str, list[Any]]:
-    """把 access_key.project_scope 归一化为两级字典 {systems,projects}。
-
-    仅接受 dict（取 systems/projects）；非 dict 抛 ValueError。
-    """
+def _norm_scope(value: Any) -> dict[str, Any]:
+    """归一化 scope；旧 Key 缺省 read_only=false，其他层级保持不变。"""
     if not isinstance(value, dict):
         raise UserInputError(
             f"project_scope 必须是 {{systems,projects}} 字典，实际类型: {type(value).__name__}"
@@ -69,6 +66,7 @@ def _norm_scope(value: Any) -> dict[str, list[Any]]:
     return {
         "systems": list(value.get("systems") or []),
         "projects": list(value.get("projects") or []),
+        "read_only": bool(value.get("read_only", False)),
     }
 
 
@@ -141,6 +139,10 @@ async def create_access_key(
         raise UserInputError(f"非法角色: {role}")
 
     scope = _norm_scope(project_scope)
+    stored_scope = dict(scope)
+    if not stored_scope["read_only"]:
+        # 默认 false 不落库，保持既有 Key/旧客户端的 scope 结构；读取时由 _norm_scope 补默认值。
+        stored_scope.pop("read_only")
     key_id, plaintext = generate_access_key()
     key_hash = hash_access_key(plaintext)
 
@@ -150,7 +152,7 @@ async def create_access_key(
         role=role,
         name=name,
         owner=owner,
-        project_scope=scope,
+        project_scope=stored_scope,
         status="active",
         lax_mode=lax_mode,
     )
@@ -170,6 +172,7 @@ async def create_access_key(
             "system_count": len(scope["systems"]),
             "project_count": len(scope["projects"]),
             "lax_mode": lax_mode,
+            "read_only": scope["read_only"],
         },
     )
 
@@ -494,33 +497,48 @@ async def remove_access_key_systems(
 async def update_access_key_mode(
     session: AsyncSession,
     *,
-    lax_mode: bool,
+    lax_mode: bool | None = None,
+    read_only: bool | None = None,
     key_ids: list[uuid.UUID] | None = None,
     role_filter: str | None = None,
     grant_all_projects: bool = False,
     actor: str = "system",
 ) -> list[AccessKey]:
-    """更新 Access Key 的审核模式（lax_mode）。
+    """更新审核模式与只读工具面；至少修改一项，其他 scope 层级保持不变。"""
+    if lax_mode is None and read_only is None:
+        raise UserInputError("lax_mode 与 read_only 至少提供一个")
 
-    定位目标 Key 复用 update_access_key_scope 的三选一逻辑
-    （优先级 key_ids > role_filter > grant_all_projects）。仅改 lax_mode，
-    不动 role/hash/status/project_scope。
-
-    返回受影响、且重新查回的 AccessKey 列表（key_hash 已 defer）。
-
-    不 commit。
-    """
     target_ids = await _resolve_scope_targets(
         session, key_ids, role_filter, grant_all_projects
     )
     if not target_ids:
         return []
 
-    await session.execute(
-        update(AccessKey)
-        .where(AccessKey.id.in_(target_ids))
-        .values(lax_mode=lax_mode)
-    )
+    if read_only:
+        roles = await session.execute(
+            select(AccessKey.role).where(AccessKey.id.in_(target_ids))
+        )
+        if "admin" in set(roles.scalars().all()):
+            raise UserInputError("admin Key 不支持 read_only，避免锁死治理入口")
+
+    if lax_mode is not None:
+        await session.execute(
+            update(AccessKey)
+            .where(AccessKey.id.in_(target_ids))
+            .values(lax_mode=lax_mode)
+        )
+    if read_only is not None:
+        read_only_json = json.dumps(read_only)
+        await session.execute(
+            text(
+                "UPDATE access_key SET project_scope = "
+                "jsonb_set(COALESCE(project_scope,'{}')::jsonb, '{read_only}', "
+                "CAST(:ro AS jsonb)) WHERE id IN :ids"
+            ).bindparams(
+                bindparam("ro", read_only_json),
+                bindparam("ids", target_ids, expanding=True),
+            )
+        )
 
     # 重新查回（defer key_hash）用于出参
     updated = await _fetch_access_keys(session, target_ids)
@@ -536,6 +554,7 @@ async def update_access_key_mode(
             "role_filter": role_filter,
             "grant_all_projects": grant_all_projects,
             "lax_mode": lax_mode,
+            "read_only": read_only,
         },
     )
     return updated

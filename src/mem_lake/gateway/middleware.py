@@ -32,7 +32,7 @@ from fastmcp.server.dependencies import (
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 
-from mem_lake.auth.rbac import ROLE_TOOLSET, has_tool_access
+from mem_lake.auth.rbac import READ_ONLY_TOOLS, ROLE_TOOLSET, has_tool_access
 from mem_lake.auth.service import authenticate_access_key
 from mem_lake.config import get_settings
 from mem_lake.db.session import AsyncSessionLocal
@@ -213,6 +213,7 @@ class AccessKeyAuthMiddleware(Middleware):
                 "project_scope": list(scope.get("projects") or []),
                 "system_scope": list(scope.get("systems") or []),
                 "lax_mode": auth_result["lax_mode"],
+                "read_only": bool(scope.get("read_only", False)),
             },
         )
 
@@ -297,7 +298,8 @@ class RBACMiddleware(Middleware):
         role = access_token.claims.get("role")
         if not role:
             return []
-        allowed = ROLE_TOOLSET.get(role, frozenset())
+        read_only = bool(access_token.claims.get("read_only", False))
+        allowed = READ_ONLY_TOOLS if read_only else ROLE_TOOLSET.get(role, frozenset())
         return [t for t in tools if t.name in allowed]
 
     async def on_list_resources(
@@ -327,9 +329,11 @@ class RBACMiddleware(Middleware):
         if not role:
             raise ToolError("认证信息缺少角色 claims")
 
-        if not has_tool_access(role, tool_name):
+        read_only = bool(access_token.claims.get("read_only", False))
+        if not has_tool_access(role, tool_name, read_only=read_only):
+            profile = "read_only " if read_only else ""
             raise ToolError(
-                f"权限拒绝：角色 '{role}' 无权调用工具 '{tool_name}'"
+                f"权限拒绝：{profile}角色 '{role}' 无权调用工具 '{tool_name}'"
             )
 
         return await call_next(context)

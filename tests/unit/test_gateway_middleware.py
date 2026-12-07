@@ -44,6 +44,35 @@ async def test_pm_sees_only_own_tools(monkeypatch, middleware):
     assert not any(n in ADMIN_ONLY_TOOLS for n in names)
 
 
+async def test_read_only_pm_sees_and_calls_only_shared_read_tools(monkeypatch, middleware):
+    from fastmcp.exceptions import ToolError
+
+    from mem_lake.auth.rbac import READ_ONLY_TOOLS
+
+    monkeypatch.setattr(
+        "mem_lake.gateway.middleware.get_access_token",
+        lambda: SimpleNamespace(
+            claims={"role": "pm", "key_id": "k", "read_only": True}
+        ),
+    )
+    result = await middleware.on_list_tools(
+        context=SimpleNamespace(), call_next=_call_next
+    )
+    assert {tool.name for tool in result} == set(READ_ONLY_TOOLS)
+
+    async def allowed(context):
+        return "ok"
+
+    read_context = SimpleNamespace(
+        message=SimpleNamespace(name="search_code_snippets")
+    )
+    assert await middleware.on_call_tool(read_context, allowed) == "ok"
+
+    write_context = SimpleNamespace(message=SimpleNamespace(name="publish_requirement"))
+    with pytest.raises(ToolError, match="read_only"):
+        await middleware.on_call_tool(write_context, allowed)
+
+
 async def test_dev_sees_only_own_tools(monkeypatch, middleware):
     """dev 列工具只看得到 dev 工具集，不含 admin 专属工具。"""
     from mem_lake.auth.rbac import DEV_TOOLS

@@ -117,6 +117,9 @@ class AccessKeyOutput(CompactOutputModel):
     lax_mode: bool = Field(
         description="审核模式：false=严格(需审批) true=宽松(免审批直接入库)"
     )
+    read_only: bool = Field(
+        default=False, description="只读工具面：true=仅 8 个共享读工具；旧 Key 默认 false"
+    )
     created_at: datetime = Field(description="创建时间")
     revoked_at: datetime | None = Field(default=None, description="吊销时间")
 
@@ -148,9 +151,13 @@ class CreateAccessKeyOutput(CompactOutputModel):
     )
     owner: str | None = Field(default=None, description="使用人/归属人")
     project_scope: list[str] = Field(description="项目范围")
+    system_scope: list[str] = Field(default=[], description="system 范围")
     lax_mode: bool = Field(
         default=False,
         description="审核模式：false=严格(需审批) true=宽松(免审批直接入库)",
+    )
+    read_only: bool = Field(
+        default=False, description="只读工具面：true=仅 8 个共享读工具"
     )
     mcp_config: str | None = Field(
         default=None,
@@ -370,6 +377,14 @@ def register_manage_tools(mcp: FastMCP) -> None:
             default=None,
             description="初始项目范围（admin 为空列表表示不受限）",
         ),
+        system_scope: list[uuid.UUID] | None = Field(
+            default=None,
+            description="初始 system 范围；悬浮需求与 system 检索需显式授权",
+        ),
+        read_only: bool = Field(
+            default=False,
+            description="只读工具面：true=仅 8 个共享读工具（仅 PM/Dev，admin 不可设）",
+        ),
         lax_mode: bool = Field(
             default=False,
             description="初始审核模式：false=严格(需审批) true=宽松(免审批直接入库)",
@@ -404,13 +419,19 @@ def register_manage_tools(mcp: FastMCP) -> None:
                     raise UserInputError(
                         "create_access_key 必须指定 project_scope（admin 为空列表）"
                     )
+                if role == "admin" and read_only:
+                    raise UserInputError("admin Key 不支持 read_only，避免锁死治理入口")
+                for system_id in system_scope or []:
+                    if await get_system(session, system_id) is None:
+                        raise UserInputError(f"system 不存在: {system_id}")
                 await _assert_projects_have_profile(session, list(project_scope or []))
                 new_key_id, plaintext = await svc_create_access_key(
                     session,
                     role=role,
                     project_scope={
-                        "systems": [],
+                        "systems": [str(sid) for sid in (system_scope or [])],
                         "projects": [str(pid) for pid in (project_scope or [])],
+                        "read_only": read_only,
                     },
                     created_by=key_id_actor,
                     lax_mode=bool(lax_mode),
@@ -425,7 +446,9 @@ def register_manage_tools(mcp: FastMCP) -> None:
                     name=name,
                     owner=owner,
                     project_scope=[str(pid) for pid in project_scope],
+                    system_scope=[str(sid) for sid in (system_scope or [])],
                     lax_mode=bool(lax_mode),
+                    read_only=read_only,
                     mcp_config=_build_mcp_config(mcp_url, plaintext),
                     user_hint=_build_user_hint(role),
                 )
@@ -541,7 +564,9 @@ def register_manage_tools(mcp: FastMCP) -> None:
                     name=ak.name,
                     owner=ak.owner,
                     project_scope=_project_scope_list(ak),
+                    system_scope=_system_scope_list(ak),
                     lax_mode=bool(ak.lax_mode),
+                    read_only=_read_only_flag(ak),
                     mcp_config=_build_mcp_config(mcp_url, plaintext),
                     user_hint=_build_user_hint(ak.role),
                 )
@@ -550,8 +575,13 @@ def register_manage_tools(mcp: FastMCP) -> None:
 
     @mcp.tool(annotations=DESTRUCTIVE_WRITE_TOOL_ANNOTATIONS)
     async def set_access_key_mode(
-        lax_mode: bool = Field(
-            description="新的审核模式：true=宽松(免审批直接入库) false=严格"
+        lax_mode: bool | None = Field(
+            default=None,
+            description="新的审核模式：true=宽松 false=严格；None=不修改",
+        ),
+        read_only: bool | None = Field(
+            default=None,
+            description="只读工具面开关：true=仅 8 个读工具，false=恢复角色工具面；None=不修改",
         ),
         key_ids: str | list[uuid.UUID] | None = Field(
             default=None,
@@ -567,11 +597,10 @@ def register_manage_tools(mcp: FastMCP) -> None:
             default=False, description="一键将全部 Key 设置为指定模式"
         ),
     ) -> AccessKeyListOutput:
-        """设置/批量设置 Key 的审核模式（lax_mode）。定位方式同
-        update_access_key_scope（key_ids > role_filter > grant_all_projects）。
+        """设置 Key 的审核模式或只读工具面，定位方式同 update_access_key_scope。
 
-        Admin 工具。lax_mode=true 表示宽松（免审批直接入库）。全局开关
-        LAX_MODE_ENABLED=false 时即使标记宽松也强制走审批。
+        lax_mode/read_only 至少传一个，未传字段保持不变；admin Key 不允许 read_only。
+        全局 LAX_MODE_ENABLED=false 时即使 lax_mode=true 也强制走审批。
         """
         try:
             key_id_actor = get_current_key_id()
@@ -579,6 +608,7 @@ def register_manage_tools(mcp: FastMCP) -> None:
                 updated = await svc_update_access_key_mode(
                     session,
                     lax_mode=lax_mode,
+                    read_only=read_only,
                     key_ids=_normalize_uuid_list(key_ids),
                     role_filter=role_filter,
                     grant_all_projects=grant_all_projects,
@@ -1093,6 +1123,12 @@ def _system_scope_list(access_key: AccessKey) -> list[str]:
     return []
 
 
+def _read_only_flag(access_key: AccessKey) -> bool:
+    """旧 Key 未声明 read_only 时保持原有完整角色工具面。"""
+    scope = access_key.project_scope
+    return bool(scope.get("read_only", False)) if isinstance(scope, dict) else False
+
+
 def _to_key_list_output(keys: Sequence[AccessKey]) -> AccessKeyListOutput:
     """AccessKey 列表 → AccessKeyListOutput 装配。"""
     items = [_to_access_key_output(k) for k in keys]
@@ -1118,6 +1154,7 @@ def _to_access_key_output(access_key: AccessKey) -> AccessKeyOutput:
         system_scope=_system_scope_list(access_key),
         status=access_key.status,
         lax_mode=bool(access_key.lax_mode),
+        read_only=_read_only_flag(access_key),
         created_at=created_at,
         revoked_at=ensure_utc(access_key.revoked_at),
     )

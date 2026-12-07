@@ -85,6 +85,7 @@ def test_pm_tools_exact():
         "publish_requirements",
         "validate_requirements",
         "search_similar_requirements",
+        "search_code_snippets",
         "analyze_impact_scope",
         "check_requirement_conflicts",
         "update_requirement_relations",
@@ -145,6 +146,27 @@ def test_get_tools_for_role_valid():
         assert len(tools) > 0
 
 
+def test_read_only_profile_has_exact_shared_read_tools():
+    from mem_lake.auth.rbac import READ_ONLY_TOOLS
+
+    expected = {
+        "list_requirements",
+        "get_requirement_context",
+        "get_node_info",
+        "get_project_info",
+        "search_similar_requirements",
+        "search_code_snippets",
+        "analyze_impact_scope",
+        "get_skill",
+    }
+    assert READ_ONLY_TOOLS == expected
+    assert get_tools_for_role("pm", read_only=True) == expected
+    assert get_tools_for_role("dev", read_only=True) == expected
+    assert has_tool_access("pm", "publish_requirement", read_only=True) is False
+    assert has_tool_access("pm", "search_code_snippets", read_only=True) is True
+    assert has_tool_access("pm", "publish_requirement") is True
+
+
 def test_get_tools_for_role_invalid_raises():
     """非法角色抛 ValueError。"""
     with pytest.raises(ValueError):
@@ -192,7 +214,7 @@ def test_rbac_tool_sets_after_role_split():
     assert has_tool_access("admin", "publish_requirement") is False
 
     # 工具数不漂移
-    assert len(PM_TOOLS) == 17
+    assert len(PM_TOOLS) == 18
     assert len(DEV_TOOLS) == 11
     assert len(ADMIN_TOOLS) == 32
 

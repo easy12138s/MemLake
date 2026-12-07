@@ -277,6 +277,82 @@ async def test_create_access_key_onboarding(admin_app):
         _assert_onboarding(data, data["plaintext"], "pm")
 
 
+async def test_create_key_with_system_and_read_only_scope_preserves_flags(
+    admin_app, db_session
+):
+    from mem_lake.auth.models import AccessKey
+
+    async with Client(admin_app) as client:
+        pid = str(uuid.uuid4())
+        await _create_profile(client, pid, "ReadOnlyProject")
+        system = _parse(
+            await client.call_tool(
+                "manage_system",
+                {"action": "create", "name": f"RO-{uuid.uuid4()}"},
+            )
+        )
+        sid = system["system_id"]
+
+        created = _parse(
+            await client.call_tool(
+                "create_access_key",
+                {
+                    "role": "dev",
+                    "project_scope": [pid],
+                    "system_scope": [sid],
+                    "read_only": True,
+                },
+            )
+        )
+        key_id = created["key_id"]
+        assert created["system_scope"] == [sid]
+        assert created["read_only"] is True
+
+        stored = await db_session.get(AccessKey, uuid.UUID(key_id))
+        assert stored.project_scope["systems"] == [sid]
+        assert stored.project_scope["read_only"] is True
+
+        updated = _parse(
+            await client.call_tool(
+                "update_access_key_scope",
+                {"project_scope": [pid], "key_ids": [key_id]},
+            )
+        )["items"][0]
+        assert updated["system_scope"] == [sid]
+        assert updated["read_only"] is True
+
+        bound = _parse(
+            await client.call_tool(
+                "manage_system",
+                {"action": "bind_keys", "system_id": sid, "key_ids": [key_id]},
+            )
+        )
+        assert bound["affected_key_ids"] == [key_id]
+        await db_session.refresh(stored)
+        assert stored.project_scope["read_only"] is True
+
+        writable = _parse(
+            await client.call_tool(
+                "set_access_key_mode",
+                {"key_ids": [key_id], "lax_mode": None, "read_only": False},
+            )
+        )["items"][0]
+        assert writable["read_only"] is False
+        assert writable["lax_mode"] is False
+
+
+async def test_admin_read_only_key_is_rejected(admin_app):
+    async with Client(admin_app) as client:
+        result = await client.call_tool(
+            "create_access_key",
+            {"role": "admin", "project_scope": [], "read_only": True},
+            raise_on_error=False,
+        )
+        assert result.is_error
+        assert "admin" in _error_text(result)
+        assert "read_only" in _error_text(result)
+
+
 async def test_update_access_key_scope_by_role(admin_app):
     """update_access_key_scope 按 role_filter 批量更新该角色 Key 的 project_scope。"""
     async with Client(admin_app) as client:
