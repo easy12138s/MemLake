@@ -405,7 +405,9 @@ def register_manage_tools(mcp: FastMCP) -> None:
         Admin 工具。role 决定工具集，project_scope 限定 pm/dev 可访问项目
         （**前置**：project_scope 中每个项目必须已建 ProjectProfile，
         否则直接拒绝——先调用 manage_project_profile create）
-        （admin 为空列表表示不受限）。同时返回两部分初始化产物，请按需分发给对应接收方：
+        （admin 为空列表表示不受限）。system_scope 用于悬浮需求与 system 检索；
+        read_only=true 时 PM/Dev 仅获 8 个共享读工具（admin 不可设）。
+        同时返回两部分初始化产物，请按需分发给对应接收方：
           · mcp_config：拼装好的 MCP 客户端配置 JSON，交【用户】粘贴到其
             MCP 客户端（Claude Desktop / Cursor / Codex 等），Agent 不自行安装 MCP；
           · user_hint：给【用户】的一句话接入提示（不含 Key），转述给其 Agent 后，

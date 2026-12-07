@@ -1198,7 +1198,8 @@ def register_write_tools(mcp: FastMCP) -> None:
         直接入库（status="approved" + decision="auto_approved"），有冲突停在待审批。
 
         PM 工具。批量添加需求节点间的关系边，审批通过后写入知识图谱。
-        from_id/to_id 必须为已有 Requirement 节点的 UUID。
+        from_id/to_id 为已有 Requirement UUID；from_ref/to_ref 另支持
+        requirement_key/external_id。仅用于两个既有需求补边；新版本应在发布时声明 related。
         project_id 可省略：两端需求按自身归属（project 或 system）校验可见性，
         悬浮需求不再需要一个无关项目作为权限锚点。
         支持 operation_id 幂等。
@@ -1225,8 +1226,8 @@ def register_write_tools(mcp: FastMCP) -> None:
         requirement_id: uuid.UUID | None = Field(
             default=None,
             description=(
-                "关联的需求 ID。传入时四类产物按类型自动建边：CodeSnippet→implements、"
-                "Solution→realized_by、DesignIntent→embodies、Pitfall→described_by；"
+                "关联的需求 ID。传入时自动建 Requirement→产物边：代码 implements、"
+                "方案 realized_by、意图 embodies、踩坑 described_by；"
                 "省略时产物挂本项目 ProjectProfile，relations 照常解析"
             ),
         ),
@@ -1237,8 +1238,9 @@ def register_write_tools(mcp: FastMCP) -> None:
         """批量提交开发产物（代码/方案/意图/踩坑），产生审批批次；宽松模式无冲突时自动入库。
 
         relations 用 ref 机制引用：artifacts 声明 ref 名，relations 的 from_ref/to_ref
-        可用批次内 ref 名或已有节点 UUID。传入 requirement_id 时四类产物按类型自动建边
-        （implements/realized_by/embodies/described_by）；产物间其他关系（如 depends_on）
+        可用批次内 ref 名或已有节点 UUID。传入 requirement_id 时自动建立
+        Requirement→产物边（implements/realized_by/embodies/described_by），方向不可写反；
+        产物间其他关系（如 depends_on）
         须在 relations 显式声明。支持 operation_id 幂等。
         """
         try:

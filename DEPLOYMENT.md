@@ -95,11 +95,11 @@ curl -X POST http://localhost:8000/mcp \
 docker exec -it deploy-mem-lake-1 memlake-bootstrap-admin
 ```
 
-明文 Key 仅显示一次，丢失只能重新创建。admin 接入后**按顺序**完成：
+明文 Key 仅在 create/rotate 时返回；丢失可 rotate，彻底停用用 revoke。admin 接入后**按顺序**完成：
 
 1. `manage_project_profile`（`action=create`）为项目建画像（`work_dir` 必填）；
 2. `manage_system`（`action=create`）建 System 域，再用 `action=add_projects` 挂载项目；
-3. `create_access_key` 为 PM / Dev 创建 Access Key（项目须已有画像）。
+3. `create_access_key` 为 PM / Dev 创建 Access Key，按用途同时配置 `project_scope`、`system_scope` 与可选 `read_only`（项目须已有画像）。
 
 > 顺序不能颠倒：`create_access_key` / `update_access_key_scope` / `manage_system add|set_projects` 都会校验项目已建画像。
 

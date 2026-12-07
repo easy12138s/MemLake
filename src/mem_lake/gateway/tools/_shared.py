@@ -199,9 +199,9 @@ class WriteToolOutput(CompactOutputModel):
     affected: list[dict[str, Any]] | None = Field(
         default=None,
         description=(
-            "受变更的既有节点清单（bind_requirement_to_project 场景）："
-            "[{node_id, node_type, title, project_id}]——绑定/解绑的回执依据；"
-            "create 类工具为 None"
+            "本次拟变更的既有节点清单（bind_requirement_to_project 场景）："
+            "[{node_id, node_type, title, project_id}]；pending_review 时未生效，"
+            "仅 status=approved 才可宣告完成；create 类工具不返回"
         ),
     )
 

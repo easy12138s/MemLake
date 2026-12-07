@@ -538,9 +538,9 @@ def register_review_tools(mcp: FastMCP) -> None:
           Agent 需向人类 admin 描述冲突详情（节点标题/相似度/匹配属性）并等待决策，
           人类确认通过后调用 review_approve，拒绝则调用 review_reject
 
-        冲突检测使用三层架构：同项目同类型（L1）→ 关键属性比对（L2）→ 内容语义
-        相似度 ≥ CONFLICT_SIMILARITY_THRESHOLD（L3，默认 0.85，用标题+正文做向量对比，
-        换 embedding 模型后需重新标定）。三层全部通过才视为冲突。
+        冲突检测为 L0 精确关键字段兜底 + L1 候选域 + L2 关键属性 + L3 内容语义。
+        L3 相似度 ≥ CONFLICT_SIMILARITY_THRESHOLD（默认 0.85，标题+正文向量对比，
+        换 embedding 模型后需重新标定）。
         """
         try:
             lifespan_ctx = get_lifespan_context()
@@ -616,7 +616,8 @@ def register_review_tools(mcp: FastMCP) -> None:
         - action=auto：逐批冲突检测，无冲突自动通过；有冲突的保持 pending
         - action=approve：逐批人工通过（review_comment 记录意见）
         - action=reject：逐批退回（review_comment 必填）
-        单批失败以 error 返回，不阻断其余批次。
+        单批失败以 error 返回，不阻断其余批次。has_more 仅表示当前游标页后还有
+        未处理批次；needs_human_review 必须等待人类，不得仅凭 remaining 重复 auto。
         """
         try:
             lifespan_ctx = get_lifespan_context()

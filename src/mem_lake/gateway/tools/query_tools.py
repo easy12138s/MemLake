@@ -411,8 +411,8 @@ def register_query_tools(mcp: FastMCP) -> None:
         ),
         fields: list[str] | None = Field(
             default=None,
-            description="出参字段白名单裁剪（可裁：module/priority/requirement_key/"
-            "source_doc；node_id/title 恒回）——大结果集只回必要字段省 token",
+            description="出参字段白名单裁剪（可选：module/priority/requirement_key/"
+            "source_doc/external_id；node_id/title 恒回）——大结果集只回必要字段省 token",
         ),
         limit: int = Field(default=50, description="页大小，默认 50，上限 200"),
         offset: int = Field(default=0, description="分页偏移"),
