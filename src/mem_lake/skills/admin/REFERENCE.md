@@ -86,7 +86,7 @@ create_access_key(
 
 - review_pending_list/query_audit_log 返回 returned/has_more；total 为兼容字段，等同本页 returned。
 - review_submission 使用 processed/remaining/has_more，语义不要混用。
-- reindex_project_vectors 返回 task_id 后用 get_reindex_status 查询，不要在写入后反复语义搜索验证。
+- reindex_project_vectors 传 project_id 时重嵌该项目；缺省/null 时全库重嵌（含悬浮需求）。返回 task_id 后用 get_reindex_status 查询，不要在写入后反复语义搜索验证。项目请求可复用同项目或全库任务；全库请求须等待已有项目范围任务完成，不能复用项目任务冒充全库完成。
 - 检索 score 向量命中通常为余弦分，纯全文命中可能是 RRF 分，非正确率。
 
 ## Skills 获取

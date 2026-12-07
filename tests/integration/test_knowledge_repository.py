@@ -23,6 +23,7 @@ from conftest import mark_node_archived, match_pattern
 from mem_lake.knowledge.repository import (
     NodeNotFoundError,
     add_edge,
+    count_nodes_by_project,
     create_node,
     get_node,
     get_node_ids_with_vectors,
@@ -799,6 +800,91 @@ class TestListNodesByProject:
         nodes = await list_nodes_by_project(db_session, project_id=pid1)
         assert len(nodes) == 2
         assert all(n.project_id == pid1 for n in nodes)
+
+    async def test_list_all_scope_includes_project_and_floating_nodes(
+        self, db_session, graph_store, mock_embedding_client, knowledge_helpers
+    ):
+        """project_id=None 应扫描全部有效节点，而不是仅扫描悬浮节点。"""
+        from sqlalchemy import select
+
+        from mem_lake.knowledge.models import KnowledgeNode
+
+        project_id = uuid.uuid4()
+        project_node = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=project_id,
+            node_type="CodeSnippet",
+            title="全库范围项目节点",
+            content="C",
+            properties=knowledge_helpers["CodeSnippet"](),
+            created_by="ak",
+        )
+        floating_node = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=None,
+            node_type="Requirement",
+            title="全库范围悬浮需求",
+            content="R",
+            properties=knowledge_helpers["Requirement"](),
+            created_by="ak",
+            system_id=uuid.uuid4(),
+        )
+        archived = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=uuid.uuid4(),
+            node_type="CodeSnippet",
+            title="全库范围归档节点",
+            content="C",
+            properties=knowledge_helpers["CodeSnippet"](),
+            created_by="ak",
+        )
+        await mark_node_archived(db_session, archived.id)
+        soft_deleted = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=uuid.uuid4(),
+            node_type="CodeSnippet",
+            title="全库范围软删节点",
+            content="C",
+            properties=knowledge_helpers["CodeSnippet"](),
+            created_by="ak",
+        )
+        soft_deleted.is_deleted = True
+        await db_session.flush()
+
+        expected_ids = set(
+            (
+                await db_session.execute(
+                    select(KnowledgeNode.id).where(
+                        KnowledgeNode.status == "approved",
+                        KnowledgeNode.is_deleted == False,  # noqa: E712
+                    )
+                )
+            ).scalars()
+        )
+        nodes = await list_nodes_by_project(
+            db_session, project_id=None, limit=10000, order_by="id"
+        )
+
+        assert {node.id for node in nodes} == expected_ids
+        assert await count_nodes_by_project(db_session, project_id=None) == len(
+            expected_ids
+        )
+        assert {project_node.id, floating_node.id} <= expected_ids
+        assert archived.id not in expected_ids
+        assert soft_deleted.id not in expected_ids
+
+        project_nodes = await list_nodes_by_project(
+            db_session, project_id=project_id, order_by="id"
+        )
+        assert {node.id for node in project_nodes} == {project_node.id}
 
     async def test_list_filter_by_type(
         self, db_session, graph_store, mock_embedding_client, knowledge_helpers

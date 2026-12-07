@@ -18,7 +18,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, func, select, update
+from sqlalchemy import CursorResult, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mem_lake.embedding.client import EmbeddingClient, get_embedding_client
@@ -95,17 +95,25 @@ async def get_task_status_counts(session: AsyncSession) -> dict[str, int]:
     return {status: int(cnt) for status, cnt in result.all()}
 
 
-async def find_running_task(project_id: uuid.UUID) -> ReindexTask | None:
-    """查项目是否有 pending/running 任务（防重入用）。返回最新一条或 None。"""
+async def find_running_task(project_id: uuid.UUID | None) -> ReindexTask | None:
+    """查与请求范围冲突的 pending/running 范围任务，排除指定节点补向量任务。
+
+    项目请求匹配同项目或能覆盖它的全库任务；全库请求返回任一项目/全库冲突，
+    由调用方判断能否复用，避免把项目任务误当作全库任务。
+    """
     async with readonly_session() as session:
-        result = await session.execute(
-            select(ReindexTask)
-            .where(
-                ReindexTask.project_id == project_id,
-                ReindexTask.status.in_([TASK_STATUS_PENDING, TASK_STATUS_RUNNING]),
-            )
-            .order_by(ReindexTask.created_at.desc())
+        stmt = select(ReindexTask).where(
+            ReindexTask.target_node_ids.is_(None),
+            ReindexTask.status.in_([TASK_STATUS_PENDING, TASK_STATUS_RUNNING]),
         )
+        if project_id is not None:
+            stmt = stmt.where(
+                or_(
+                    ReindexTask.project_id == project_id,
+                    ReindexTask.project_id.is_(None),
+                )
+            )
+        result = await session.execute(stmt.order_by(ReindexTask.created_at.desc()))
         return result.scalars().first()
 
 
@@ -160,9 +168,8 @@ async def _reindex_worker(
     状态机：pending → running → done / failed。进度（processed/total）实时落库，
     供 get_reindex_status 轮询。异常时整体标记 failed 并记录 error。
 
-    project_id 可为 None：仅「嵌入指定节点」任务（start_embed_nodes_task）允许
-    project_id 为空，此类任务在下面 target_node_ids 分支提前 return，不会进入
-    需要按项目过滤的整库扫描路径（list/count 均要求非空 project_id）。
+    project_id 可为 None：指定节点任务表示节点可跨项目/悬浮；范围重嵌任务表示
+    不添加项目过滤，由同一扫描路径覆盖项目节点与悬浮需求。
     """
     try:
         # 防重入 DB 抢占：仅当任务仍为 pending 时置 running（条件更新）。
@@ -184,9 +191,7 @@ async def _reindex_worker(
             )
             return
 
-        # 进入整库扫描（按项目过滤）：只有 project_id 非空的任务才会走到此路径
-        # （project_id=None 的嵌入任务已在上方 return），此处防御性断言供类型收窄。
-        assert project_id is not None
+        # 范围扫描：project_id 非空时按项目过滤，None 时全库；指定节点任务已在上方返回。
         async with transactional_session() as session:
             total = await count_nodes_by_project(
                 session, project_id=project_id, status="approved"
@@ -348,9 +353,9 @@ async def start_embed_nodes_task(
 
 
 async def start_reindex_task(
-    project_id: uuid.UUID, actor: str, batch_size: int | None = None
+    project_id: uuid.UUID | None, actor: str, batch_size: int | None = None
 ) -> uuid.UUID:
-    """异步提交重嵌任务：建记录 + 启动后台 worker，返回 task_id。"""
+    """异步提交项目/全库重嵌任务：建记录 + 启动后台 worker，返回 task_id。"""
     task_id, size = await _start_task(project_id, actor, batch_size, target_node_ids=None)
     logger.info(
         "reindex task %s started: project=%s batch_size=%d", task_id, project_id, size

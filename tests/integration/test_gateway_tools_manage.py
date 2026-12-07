@@ -677,6 +677,116 @@ async def test_manage_system_list_returns_project_ids(admin_app, db_session):
 
 
 # ============================================================================
+# 向量范围重嵌：项目兼容、缺省全库与范围冲突
+# ============================================================================
+
+
+async def _delete_reindex_tasks(*task_ids: uuid.UUID | None) -> None:
+    """清理本组测试创建的任务，避免 NULL 全库范围影响其他用例。"""
+    ids = [task_id for task_id in task_ids if task_id is not None]
+    if not ids:
+        return
+    from sqlalchemy import delete
+
+    from mem_lake.db.session import AsyncSessionLocal
+    from mem_lake.gateway.models import ReindexTask
+
+    async with AsyncSessionLocal() as session:
+        await session.execute(delete(ReindexTask).where(ReindexTask.id.in_(ids)))
+        await session.commit()
+
+
+async def test_reindex_project_scope_remains_compatible(admin_app, monkeypatch):
+    """显式项目参数仍创建项目范围任务，原出参语义不变。"""
+    task_id = None
+    project_id = uuid.uuid4()
+    try:
+        async with Client(admin_app) as client:
+            from mem_lake.gateway import background_tasks
+
+            monkeypatch.setattr(background_tasks, "_spawn_worker", lambda *args: None)
+            data = _parse(
+                await client.call_tool(
+                    "reindex_project_vectors",
+                    {"project_id": str(project_id), "batch_size": 1},
+                )
+            )
+            task_id = uuid.UUID(data["task_id"])
+            assert data["project_id"] == str(project_id)
+            assert data["status"] == "pending"
+
+            status = _parse(
+                await client.call_tool(
+                    "get_reindex_status", {"task_id": str(task_id)}
+                )
+            )
+            assert status["project_id"] == str(project_id)
+            assert status["status"] == "pending"
+    finally:
+        await _delete_reindex_tasks(task_id)
+
+
+async def test_reindex_without_project_defaults_to_all_scope(admin_app, monkeypatch):
+    """缺省项目参数创建全库范围任务，提交和状态出参均显式返回 null。"""
+    task_id = None
+    try:
+        async with Client(admin_app) as client:
+            from mem_lake.gateway import background_tasks
+
+            monkeypatch.setattr(background_tasks, "_spawn_worker", lambda *args: None)
+            data = _parse(await client.call_tool("reindex_project_vectors", {}))
+            task_id = uuid.UUID(data["task_id"])
+            assert "project_id" in data
+            assert data["project_id"] is None
+            assert data["status"] == "pending"
+
+            status = _parse(
+                await client.call_tool(
+                    "get_reindex_status", {"task_id": str(task_id)}
+                )
+            )
+            assert "project_id" in status
+            assert status["project_id"] is None
+
+        from mem_lake.db.session import AsyncSessionLocal
+        from mem_lake.gateway.models import ReindexTask
+
+        async with AsyncSessionLocal() as session:
+            task = await session.get(ReindexTask, task_id)
+            assert task is not None
+            assert task.project_id is None
+            assert task.target_node_ids is None
+    finally:
+        await _delete_reindex_tasks(task_id)
+
+
+async def test_reindex_all_scope_rejects_running_project_task(admin_app, monkeypatch):
+    """项目任务不能覆盖全库请求；冲突时返回可执行错误而非其 task_id。"""
+    project_task_id = None
+    try:
+        async with Client(admin_app) as client:
+            from mem_lake.gateway import background_tasks
+
+            monkeypatch.setattr(background_tasks, "_spawn_worker", lambda *args: None)
+            project_data = _parse(
+                await client.call_tool(
+                    "reindex_project_vectors",
+                    {"project_id": str(uuid.uuid4()), "batch_size": 1},
+                )
+            )
+            project_task_id = uuid.UUID(project_data["task_id"])
+
+            result = await client.call_tool(
+                "reindex_project_vectors", {}, raise_on_error=False
+            )
+            assert result.is_error
+            assert "已有项目范围重嵌任务" in _error_text(result)
+            assert "完成后再发起全库重嵌" in _error_text(result)
+    finally:
+        await _delete_reindex_tasks(project_task_id)
+
+
+# ============================================================================
 # C1/ISSUE-18：Access Key name/owner 与审计 actor 回显
 # ============================================================================
 

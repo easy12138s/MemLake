@@ -313,7 +313,9 @@ def _normalize_uuid_list(
 class ReindexOutput(CompactOutputModel):
     """reindex_project_vectors 工具出参。"""
 
-    project_id: uuid.UUID = Field(description="项目 ID")
+    project_id: uuid.UUID | None = Field(
+        description="项目 ID（全库范围重嵌为 null；核心范围字段恒回）"
+    )
     task_id: uuid.UUID = Field(description="异步重嵌任务 ID，用于 get_reindex_status 轮询")
     reindexed: int = Field(description="已重建向量的节点数（任务未结束时为 0）")
     status: str = Field(description="任务状态：pending/running/done/failed")
@@ -324,7 +326,7 @@ class ReindexStatusOutput(CompactOutputModel):
 
     task_id: uuid.UUID = Field(description="任务 ID")
     project_id: uuid.UUID | None = Field(
-        default=None, description="项目 ID（审批补向量的节点级任务可为 null）"
+        description="项目 ID（全库重嵌或悬浮节点补向量为 null；核心范围字段恒回）"
     )
     status: str = Field(description="任务状态：pending/running/done/failed")
     total: int | None = Field(default=None, description="总量（已开始执行后为节点总数）")
@@ -970,27 +972,37 @@ def register_manage_tools(mcp: FastMCP) -> None:
 
     @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
     async def reindex_project_vectors(
-        project_id: uuid.UUID = Field(description="归属项目 ID"),
+        project_id: uuid.UUID | None = Field(
+            default=None,
+            description="归属项目 ID；缺省/null 表示全库重嵌（含悬浮需求）",
+        ),
         batch_size: int = Field(
             default=50, description="后台批量向量化每批节点数（默认 50）"
         ),
     ) -> ReindexOutput:
-        """异步重建项目内全部知识节点的向量（admin 运维工具）。
+        """异步重建项目或全库知识节点的向量（admin 运维工具）。
 
         本工具立即返回任务 ID（task_id），真正的向量重嵌在后台分批执行，
-        避免大项目同步执行导致的 MCP 调用超时。提交后通过 get_reindex_status 轮询进度。
-        若同一项目已有进行中（pending/running）任务，直接返回该任务（防重入，避免重复全量重嵌）。
-        仅重建 approved 状态节点。
+        避免同步执行导致的 MCP 调用超时。提交后通过 get_reindex_status 轮询进度。
+        project_id 缺省时全库重嵌，项目节点与悬浮需求走同一扫描和写回流程。
+        已有能覆盖请求范围的任务时直接返回该任务；全库请求与项目范围任务冲突时明确报错。
+        仅重建 approved 且未软删的节点。
         """
         try:
-            validate_project_access(project_id)
+            if project_id is not None:
+                validate_project_access(project_id)
             batch_size = max(1, min(int(batch_size), 500))
             actor = get_current_key_id()
 
             existing = await find_running_task(project_id)
             if existing is not None:
+                if project_id is None and existing.project_id is not None:
+                    raise UserInputError(
+                        f"已有项目范围重嵌任务（task_id={existing.id}，"
+                        f"project_id={existing.project_id}），完成后再发起全库重嵌"
+                    )
                 return ReindexOutput(
-                    project_id=project_id,
+                    project_id=existing.project_id,
                     task_id=existing.id,
                     reindexed=existing.reindexed or 0,
                     status=existing.status,

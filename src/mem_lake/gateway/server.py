@@ -93,7 +93,8 @@ async def _detect_embedding_change(embedding_client: EmbeddingClient) -> None:
         if changed:
             logger.warning(
                 "检测到 embedding 模型/提供商变更：%s -> %s。存量向量由旧模型生成、"
-                "检索可能不准；请用 reindex_project_vectors 逐项目重嵌，或切回原 provider。",
+                "检索可能不准；请缺省 project_id 调用 reindex_project_vectors 全库重嵌"
+                "（含悬浮需求），或切回原 provider。",
                 latest,
                 current_sig,
             )

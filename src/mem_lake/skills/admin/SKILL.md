@@ -71,7 +71,7 @@ manage_project_profile(create)
 - **get_node_info** — 节点归属诊断
 - **list_knowledge** — 项目知识节点枚举
 - **query_audit_log** — 审计追溯
-- **reindex_project_vectors / get_reindex_status** — 向量重建与进度
+- **reindex_project_vectors / get_reindex_status** — 项目/全库向量重建与进度；缺省 project_id 全库重嵌（含悬浮需求）
 - **get_graph_stats / get_graph_quality_report** — 图规模与质量
 - **generate_rule_edges** — 规则边批次生成
 - **get_skill** — 按需读取 SKILL/REFERENCE

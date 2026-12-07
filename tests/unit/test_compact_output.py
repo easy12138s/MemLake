@@ -10,6 +10,7 @@ from fastmcp import Client, FastMCP
 from pydantic import TypeAdapter
 
 from mem_lake.gateway.tools._shared import WriteToolOutput
+from mem_lake.gateway.tools.manage_tools import ReindexOutput, ReindexStatusOutput
 from mem_lake.gateway.tools.query_tools import (
     GetProjectInfoOutput,
     NodeInfoOutput,
@@ -134,12 +135,20 @@ def test_core_nullable_fields_remain_explicitly_present():
         submitted_at=datetime.now(timezone.utc),
         items=[],
     )
+    reindex = ReindexOutput(
+        project_id=None, task_id=node_id, reindexed=0, status="pending"
+    )
+    reindex_status = ReindexStatusOutput(
+        task_id=node_id, project_id=None, status="pending"
+    )
 
     assert _dump(node)["project_id"] is None
     assert _dump(node)["system_id"] is None
     assert _dump(project)["project"] is None
     assert _dump(context)["requirement"] is None
     assert _dump(review)["project_id"] is None
+    assert _dump(reindex)["project_id"] is None
+    assert _dump(reindex_status)["project_id"] is None
 
 
 @pytest.mark.asyncio

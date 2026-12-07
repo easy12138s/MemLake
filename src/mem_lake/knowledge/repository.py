@@ -721,23 +721,24 @@ def _apply_status_filter(
 async def list_nodes_by_project(
     session: AsyncSession,
     *,
-    project_id: uuid.UUID,
+    project_id: uuid.UUID | None,
     node_type: str | None = None,
     status: str | None = "approved",
     limit: int = 100,
     offset: int = 0,
     order_by: str | None = None,
 ) -> list[KnowledgeNode]:
-    """按项目列出节点（支持类型与状态过滤，分页）。
+    """按可选项目范围列出节点（支持类型与状态过滤、分页）。
 
-    过滤规则：
+    project_id=None 表示不添加项目过滤，供全库重嵌使用；项目节点与悬浮需求
+    自然走同一查询。过滤规则：
     - status="approved"（默认）：仅返回 approved 且未软删除的节点
     - status="archived"：仅返回 archived 节点（is_deleted 隐含 True）
     - status=None：返回所有节点（含 archived），不过滤状态与软删除
     """
-    stmt = _apply_status_filter(
-        select(KnowledgeNode).where(KnowledgeNode.project_id == project_id), status
-    )
+    stmt = _apply_status_filter(select(KnowledgeNode), status)
+    if project_id is not None:
+        stmt = stmt.where(KnowledgeNode.project_id == project_id)
     if node_type is not None:
         stmt = stmt.where(KnowledgeNode.type == node_type)
 
@@ -828,19 +829,16 @@ async def list_requirements(
 async def count_nodes_by_project(
     session: AsyncSession,
     *,
-    project_id: uuid.UUID,
+    project_id: uuid.UUID | None,
     status: str | None = "approved",
 ) -> int:
-    """统计项目内节点数（与 list_nodes_by_project 同过滤规则）。
+    """统计可选项目范围内节点数（与 list_nodes_by_project 同过滤规则）。
 
-    供 reindex 后台任务预估总量、驱动进度展示。
+    project_id=None 表示全库。供 reindex 后台任务预估总量、驱动进度展示。
     """
-    stmt = _apply_status_filter(
-        select(func.count()).select_from(KnowledgeNode).where(
-            KnowledgeNode.project_id == project_id
-        ),
-        status,
-    )
+    stmt = _apply_status_filter(select(func.count()).select_from(KnowledgeNode), status)
+    if project_id is not None:
+        stmt = stmt.where(KnowledgeNode.project_id == project_id)
     result = await session.execute(stmt)
     return int(result.scalar() or 0)
 
