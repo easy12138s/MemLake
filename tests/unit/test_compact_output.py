@@ -12,9 +12,12 @@ from pydantic import TypeAdapter
 from mem_lake.gateway.tools._shared import WriteToolOutput
 from mem_lake.gateway.tools.query_tools import (
     GetProjectInfoOutput,
+    NodeInfoOutput,
+    RequirementContextOutput,
     RequirementListItem,
     _to_project_info,
 )
+from mem_lake.gateway.tools.review_tools import ReviewBatchDetailOutput
 from mem_lake.gateway.tools.search_tools import HybridSearchOutput, SearchItemOutput
 
 
@@ -103,6 +106,40 @@ def test_project_info_keeps_assigned_system_meta_and_has_profile():
     assert "profile" not in dumped["project"]
     assert "projects" not in dumped
     assert "scope" not in dumped
+
+
+def test_core_nullable_fields_remain_explicitly_present():
+    node_id = uuid.uuid4()
+    node = NodeInfoOutput(
+        node_id=node_id,
+        found=False,
+        project_id=None,
+        system_id=None,
+        hint="不存在",
+    )
+    project = GetProjectInfoOutput(
+        action="get", project=None, reason="no_profile"
+    )
+    context = RequirementContextOutput(
+        requirement_id=node_id, requirement=None, related_nodes=[], total=0
+    )
+    review = ReviewBatchDetailOutput(
+        batch_id=node_id,
+        project_id=None,
+        batch_type="update_node",
+        submitted_by="ak_pm",
+        submitter_role="pm",
+        summary="悬浮更新",
+        status="pending_review",
+        submitted_at=datetime.now(timezone.utc),
+        items=[],
+    )
+
+    assert _dump(node)["project_id"] is None
+    assert _dump(node)["system_id"] is None
+    assert _dump(project)["project"] is None
+    assert _dump(context)["requirement"] is None
+    assert _dump(review)["project_id"] is None
 
 
 @pytest.mark.asyncio

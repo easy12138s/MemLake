@@ -204,7 +204,7 @@ class GetProjectInfoOutput(CompactOutputModel):
     )
     projects: list[ProjectInfo] = Field(default=[], description="list 结果数组")
     project: ProjectInfo | None = Field(
-        default=None, description="get 结果（无画像时为 null）"
+        description="get 结果（无画像时为 null；action=get 时恒回）"
     )
 
 
@@ -262,10 +262,10 @@ class NodeInfoOutput(CompactOutputModel):  # type: ignore[misc]  # 与文件内�
         description="是否软删除（已软删时 found=false + is_deleted=true；不存在为 null）",
     )
     project_id: uuid.UUID | None = Field(
-        default=None, description="归属项目 ID（悬浮需求为 null）"
+        description="归属项目 ID（悬浮需求为 null；核心归属字段恒回）"
     )
     system_id: uuid.UUID | None = Field(
-        default=None, description="归属 system 域 ID（资产类节点为 null）"
+        description="归属 system 域 ID（资产类节点为 null；核心归属字段恒回）"
     )
     requirement_key: str | None = Field(default=None, description="需求主键（非需求为 null）")
     hint: str | None = Field(
@@ -279,7 +279,7 @@ class RequirementContextOutput(CompactOutputModel):
 
     requirement_id: uuid.UUID = Field(description="需求节点 ID")
     requirement: dict[str, Any] | None = Field(
-        default=None, description="需求节点详情（None 表示不存在）"
+        description="需求节点详情（None 表示不存在；核心字段恒回）"
     )
     related_nodes: list[RelatedNodeOutput] = Field(
         default=[], description="关联节点列表（无严格排序，depth 字段标注跳数）"
@@ -659,6 +659,8 @@ def register_query_tools(mcp: FastMCP) -> None:
                     return NodeInfoOutput(
                         node_id=node_id,
                         found=False,
+                        project_id=None,
+                        system_id=None,
                         hint=(
                             "节点不存在；若刚写入请确认审批已通过（status=approved）"
                         ),
@@ -668,6 +670,8 @@ def register_query_tools(mcp: FastMCP) -> None:
                         node_id=node_id,
                         found=False,
                         is_deleted=True,
+                        project_id=None,
+                        system_id=None,
                         hint="节点已软删（is_deleted=true），不返回内容",
                     )
                 if node.project_id is not None:
@@ -982,7 +986,7 @@ async def _get_project_info_core(
             else None
         )
         return GetProjectInfoOutput(
-            action="list", scope=scope_meta, projects=projects, hint=hint
+            action="list", scope=scope_meta, projects=projects, hint=hint, project=None
         )
 
     elif action == "get":

@@ -184,7 +184,7 @@ class ReviewBatchDetailOutput(CompactOutputModel):
 
     batch_id: uuid.UUID = Field(description="批次 ID")
     project_id: uuid.UUID | None = Field(
-        default=None, description="归属项目 ID（悬浮 system 需求批次为 None）"
+        description="归属项目 ID（悬浮 system 需求批次为 None；核心归属字段恒回）"
     )
     batch_type: str = Field(description="批次类型")
     submitted_by: str = Field(description="提交者 Access Key ID")

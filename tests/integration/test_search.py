@@ -117,7 +117,10 @@ class TestVectorSearch:
         )
 
         results = await vector_searcher.search(
-            db_session, query="用户登录鉴权", top_k=10
+            db_session,
+            query="用户登录鉴权",
+            top_k=10,
+            filters=FilterSpec(project_id=pid),
         )
 
         assert len(results) >= 1
