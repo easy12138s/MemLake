@@ -1,0 +1,452 @@
+"""WP1 retrieval benchmark 的纯指标、校验、聚合与指纹测试。"""
+
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID
+
+import pytest
+
+from scripts.retrieval_benchmark import (
+    METRIC_NAMES,
+    RerankTrackingClient,
+    aggregate_metrics,
+    assemble_ablation_rankings,
+    build_fingerprint,
+    engine_top_k,
+    evaluate_query,
+    evaluate_ranking,
+    load_dataset,
+    read_only_database_url,
+    run_mcp_queries,
+)
+
+
+def _row(query_id: str, query_type: str, value: float, node_metrics: dict[str, float]):
+    metrics = {name: value for name in METRIC_NAMES}
+    return {
+        "query_id": query_id,
+        "query_type": query_type,
+        "metrics": metrics,
+        "node_type_metrics": {
+            node_type: {name: node_value for name in METRIC_NAMES}
+            for node_type, node_value in node_metrics.items()
+        },
+    }
+
+
+def _query_dict(query_id: str = "synthetic-q1") -> dict:
+    return {
+        "query_id": query_id,
+        "query": "synthetic cache lookup",
+        "tool": "search_similar_requirements",
+        "scope": {"project_id": "00000000-0000-4000-8000-000000000101"},
+        "query_type": "natural_language",
+        "relevant": {
+            "00000000-0000-4000-8000-000000000201": {
+                "grade": 2,
+                "title": "Synthetic cache requirement",
+                "node_type": "Requirement",
+            }
+        },
+        "top_n": 10,
+        "match_mode": "all",
+        "min_score": 0.5,
+    }
+
+
+def test_metrics_match_hand_calculated_partial_hit_and_duplicates():
+    """重复 ID 只保留首次排名；相关度 0 不算正相关。"""
+    relevant = {"a": 2, "b": 1, "ignored": 0}
+
+    result = evaluate_ranking(relevant, ["x", "a", "a", "b"])
+
+    assert result["returned"] == 4
+    assert result["unique_returned"] == 3
+    assert result["duplicate_returned"] == 1
+    assert result["recall@5"] == 1.0
+    assert result["recall@10"] == 1.0
+    assert result["precision@5"] == pytest.approx(2 / 5)
+    assert result["mrr@10"] == pytest.approx(1 / 2)
+    # DCG = 3/log2(3) + 1/log2(4); IDCG = 3 + 1/log2(3)。
+    assert result["ndcg@10"] == pytest.approx(0.659001804802413)
+
+
+def test_metrics_handle_empty_results_and_zero_relevant_queries():
+    empty = evaluate_ranking({"a": 2}, [])
+    zero_relevant = evaluate_ranking({"a": 0}, ["a"])
+    no_annotations = evaluate_ranking({}, ["a"])
+
+    for result in (empty, zero_relevant, no_annotations):
+        for name in METRIC_NAMES:
+            assert result[name] == 0.0
+    assert empty["returned"] == 0
+    assert empty["unique_returned"] == 0
+
+
+def test_metrics_cut_all_rank_based_measures_at_their_documented_k():
+    ranked = [f"x{i}" for i in range(10)] + ["a"]
+
+    result = evaluate_ranking({"a": 2}, ranked)
+
+    assert result["recall@5"] == 0.0
+    assert result["recall@10"] == 0.0
+    assert result["precision@5"] == 0.0
+    assert result["mrr@10"] == 0.0
+    assert result["ndcg@10"] == 0.0
+
+
+def test_query_evaluation_groups_node_types_without_reordering_user_results(tmp_path):
+    row = _query_dict()
+    row["relevant"]["00000000-0000-4000-8000-000000000202"] = {
+        "grade": 1,
+        "title": "Synthetic secondary cache requirement",
+        "node_type": "Requirement",
+    }
+    query = load_dataset_from_dicts([row], tmp_path).queries[0]
+    hits = [
+        {
+            "node_id": "00000000-0000-4000-8000-000000000201",
+            "title": "Synthetic cache requirement",
+            "node_type": "Requirement",
+        }
+    ]
+
+    result = evaluate_query(query, hits, degraded=True, latency_ms=12.5)
+
+    assert result["degraded"] is True
+    assert result["latency_ms"] == 12.5
+    assert result["metrics"]["mrr@10"] == 1.0
+    assert result["node_type_metrics"]["Requirement"]["recall@5"] == 0.5
+    assert result["ranking"][0]["node_id"] == "00000000-0000-4000-8000-000000000201"
+
+
+def test_macro_aggregation_gives_each_query_and_type_equal_weight():
+    rows = [
+        _row("q1", "natural_language", 0.5, {"CodeSnippet": 0.5}),
+        _row("q2", "natural_language", 1.0, {"Pitfall": 1.0}),
+        _row("q3", "troubleshooting", 0.0, {"CodeSnippet": 0.0}),
+    ]
+
+    result = aggregate_metrics(rows)
+
+    assert result["overall"]["count"] == 3
+    assert result["overall"]["recall@5"] == pytest.approx(0.5)
+    assert result["by_query_type"]["natural_language"]["recall@5"] == pytest.approx(0.75)
+    assert result["query_type_macro"]["recall@5"] == pytest.approx(0.375)
+    assert result["by_node_type"]["CodeSnippet"]["count"] == 2
+    assert result["by_node_type"]["CodeSnippet"]["recall@5"] == pytest.approx(0.25)
+    assert result["node_type_macro"]["recall@5"] == pytest.approx(0.625)
+
+
+def load_dataset_from_dicts(rows: list[dict], tmp_path: Path):
+    """测试辅助：通过真实 JSONL 解析路径构造数据集。"""
+    path = tmp_path / "retrieval-benchmark-test-input.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return load_dataset(path)
+
+
+def test_jsonl_loader_applies_documented_defaults_and_preserves_null_min_score(tmp_path):
+    defaulted = _query_dict("q-default")
+    del defaulted["match_mode"]
+    del defaulted["min_score"]
+    disabled = _query_dict("q-disabled")
+    disabled["min_score"] = None
+    path = tmp_path / "dataset.jsonl"
+    path.write_text(
+        json.dumps(defaulted) + "\n" + json.dumps(disabled) + "\n", encoding="utf-8"
+    )
+
+    dataset = load_dataset(path)
+
+    assert dataset.queries[0].match_mode == "all"
+    assert dataset.queries[0].min_score == 0.5
+    assert dataset.queries[1].min_score is None
+    assert dataset.queries[0].scope == {
+        "project_id": UUID("00000000-0000-4000-8000-000000000101")
+    }
+    assert len(dataset.sha256) == 64
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["query_id", "query", "tool", "scope", "query_type", "relevant", "top_n"],
+)
+def test_jsonl_loader_rejects_missing_required_fields(field, tmp_path):
+    row = _query_dict()
+    del row[field]
+    path = tmp_path / "dataset.jsonl"
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=field):
+        load_dataset(path)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        ({"tool": "unknown_search"}, "tool"),
+        ({"scope": {}}, "scope"),
+        (
+            {
+                "scope": {
+                    "project_id": "00000000-0000-4000-8000-000000000101",
+                    "system_id": "00000000-0000-4000-8000-000000000102",
+                }
+            },
+            "scope",
+        ),
+        ({"query_type": "other"}, "query_type"),
+        ({"top_n": 0}, "top_n"),
+        ({"top_n": True}, "top_n"),
+        ({"match_mode": "some"}, "match_mode"),
+        ({"min_score": 1.01}, "min_score"),
+        ({"min_score": math.nan}, "非法 JSON 数值"),
+        ({"unexpected": True}, "未知字段"),
+    ],
+)
+def test_jsonl_loader_rejects_invalid_values(mutation, message, tmp_path):
+    row = _query_dict()
+    row.update(mutation)
+    path = tmp_path / "dataset.jsonl"
+    path.write_text(json.dumps(row, allow_nan=True) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        load_dataset(path)
+
+
+@pytest.mark.parametrize("grade", [-1, 3, 1.5, True, "2"])
+def test_jsonl_loader_rejects_invalid_relevance_grades(grade, tmp_path):
+    row = _query_dict()
+    node_id = next(iter(row["relevant"]))
+    row["relevant"][node_id]["grade"] = grade
+    path = tmp_path / "dataset.jsonl"
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="grade"):
+        load_dataset(path)
+
+
+def test_jsonl_loader_rejects_duplicate_query_ids(tmp_path):
+    path = tmp_path / "dataset.jsonl"
+    path.write_text(json.dumps(_query_dict()) + "\n" + json.dumps(_query_dict()) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="重复 query_id"):
+        load_dataset(path)
+
+
+def test_committed_fixture_is_valid_and_covers_all_target_node_types():
+    path = Path(__file__).parents[1] / "fixtures" / "retrieval_benchmark.jsonl"
+
+    dataset = load_dataset(path)
+
+    assert len(dataset.queries) >= 5
+    assert {
+        annotation.node_type
+        for query in dataset.queries
+        for annotation in query.relevant.values()
+    } == {"Requirement", "CodeSnippet", "Pitfall", "Solution", "DesignIntent"}
+
+
+def test_fingerprint_records_effective_parameters_and_reranker_non_execution(tmp_path):
+    row = _query_dict()
+    row["top_n"] = 100
+    query = load_dataset_from_dicts([row], tmp_path).queries[0]
+
+    fingerprint = build_fingerprint(
+        commit="abc123",
+        schema_head="0008",
+        dataset_sha256="d" * 64,
+        snapshot_id="synthetic-snapshot-v1",
+        corpus_fingerprint="c" * 64,
+        queries=[query],
+        embedding={"provider": "local", "model": "synthetic-embedding", "dimension": 1024},
+        reranker={"enabled": True, "model": "synthetic-reranker", "top_k": 10},
+        reranker_actual={"status": "fallback", "executed": False, "calls": 0, "fallbacks": 1},
+    )
+
+    assert fingerprint["commit"] == "abc123"
+    assert fingerprint["schema_head"] == "0008"
+    assert fingerprint["dataset_sha256"] == "d" * 64
+    assert fingerprint["snapshot_id"] == "synthetic-snapshot-v1"
+    assert fingerprint["corpus_fingerprint"] == "c" * 64
+    assert fingerprint["configurations"] == [
+        {"top_n": 100, "engine_top_k": 100, "match_mode": "all", "min_score": 0.5}
+    ]
+    assert fingerprint["reranker"]["actual"]["executed"] is False
+    assert fingerprint["reranker"]["actual"]["calls"] == 0
+    assert len(fingerprint["sha256"]) == 64
+
+
+def test_engine_top_k_matches_production_expansion():
+    assert engine_top_k(1) == 50
+    assert engine_top_k(50) == 50
+    assert engine_top_k(100) == 100
+    assert engine_top_k(200) == 200
+
+
+def test_ablation_url_forces_database_level_read_only_transactions():
+    url = read_only_database_url(
+        "postgresql+psycopg_async://user:secret@db.example/memlake", statement_timeout_ms=1234
+    )
+
+    assert "default_transaction_read_only=on" in url.query["options"]
+    assert "statement_timeout=1234" in url.query["options"]
+    assert "secret" not in str(fingerprint_safe_url(url))
+
+
+def fingerprint_safe_url(url) -> str:
+    """仅用于断言脱敏行为的本地辅助，不属于被测实现。"""
+    return url.render_as_string(hide_password=True)
+
+
+@pytest.mark.asyncio
+async def test_mcp_runner_uses_explicit_http_url_key_and_scope(tmp_path):
+    row = _query_dict()
+    row["scope"] = {"system_id": "00000000-0000-4000-8000-000000000102"}
+    query = load_dataset_from_dicts([row], tmp_path).queries[0]
+    calls = []
+
+    class FakeClient:
+        def __init__(self, url, *, headers):
+            assert url == "http://memlake-test.example/mcp"
+            assert headers == {"X-MCP-Key": "caller-provided-key"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def call_tool(self, tool, arguments):
+            calls.append((tool, arguments))
+            return SimpleNamespace(
+                structured_content={
+                    "fused": [],
+                    "returned": 0,
+                    "candidates_total": 0,
+                    "degraded": False,
+                }
+            )
+
+    results = await run_mcp_queries(
+        [query],
+        mcp_url="http://memlake-test.example/mcp",
+        mcp_key="caller-provided-key",
+        client_factory=FakeClient,
+    )
+
+    assert results[0]["metrics"]["recall@5"] == 0.0
+    assert calls == [
+        (
+            "search_similar_requirements",
+            {
+                "query": "synthetic cache lookup",
+                "system_id": "00000000-0000-4000-8000-000000000102",
+                "top_n": 10,
+                "min_score": 0.5,
+                "match_mode": "all",
+                "semantic_tags": False,
+            },
+        )
+    ]
+    assert results[0]["reranker"]["executed"] is None
+
+
+def test_default_mcp_client_uses_http_transport_headers_without_opening_a_connection():
+    from scripts.retrieval_benchmark import create_http_mcp_client
+
+    client = create_http_mcp_client("http://memlake-test.example/mcp", "caller-provided-key")
+
+    assert client.transport.url == "http://memlake-test.example/mcp"
+    assert client.transport.headers == {"X-MCP-Key": "caller-provided-key"}
+
+
+def test_ablation_preserves_pool_candidate_and_final_top_n_distinctions(tmp_path):
+    from mem_lake.search.fusion import SearchResult
+
+    row = _query_dict()
+    row["top_n"] = 1
+    query = load_dataset_from_dicts([row], tmp_path).queries[0]
+    a = UUID("00000000-0000-4000-8000-000000000201")
+    b = UUID("00000000-0000-4000-8000-000000000202")
+
+    def hit(node_id, score, source):
+        return SearchResult(
+            node_id=node_id,
+            title=str(node_id),
+            content="synthetic",
+            node_type="Requirement",
+            score=score,
+            source=source,
+            properties={},
+            tags=[],
+        )
+
+    vector = [hit(a, 0.4, "vector"), hit(b, 0.9, "vector")]
+    fulltext = [hit(a, 0.2, "fulltext")]
+
+    variants = assemble_ablation_rankings(
+        query,
+        vector,
+        fulltext,
+        reranked=[hit(b, 0.9, "fused"), hit(a, 0.4, "fused")],
+    )
+
+    # 当前生产路径先 top_n 再 min_score：a 被滤掉后不补 b（WP3 的既有问题口径）。
+    assert variants["vector"]["hits"] == []
+    assert variants["vector"]["fused_pool"] == 2
+    assert variants["vector"]["candidates"] == 1
+    assert [str(item.node_id) for item in variants["fulltext"]["hits"]] == [str(a)]
+    assert variants["rrf"]["fused_pool"] == 2
+    assert variants["rrf"]["candidates"] == 2
+    assert len(variants["rrf"]["hits"]) == 1
+    assert [str(item.node_id) for item in variants["rrf_rerank"]["hits"]] == [str(b)]
+    assert variants["rrf_rerank"]["candidates"] == 2
+
+
+@pytest.mark.asyncio
+async def test_rerank_tracker_counts_real_calls_successes_and_fallbacks():
+    class UnavailableClient:
+        async def has_rerank(self):
+            return False
+
+        async def rerank(self, query, texts):
+            raise AssertionError("不可用客户端不得调用 rerank")
+
+    unavailable = RerankTrackingClient(UnavailableClient())
+    assert await unavailable.has_rerank() is False
+    assert unavailable.actual == {
+        "status": "fallback",
+        "executed": False,
+        "calls": 0,
+        "successful_calls": 0,
+        "fallbacks": 1,
+    }
+
+    class BrokenHealthClient:
+        async def has_rerank(self):
+            raise RuntimeError("synthetic health failure")
+
+    broken_health = RerankTrackingClient(BrokenHealthClient())
+    with pytest.raises(RuntimeError, match="synthetic health failure"):
+        await broken_health.has_rerank()
+    assert broken_health.actual["executed"] is False
+    assert broken_health.actual["calls"] == 0
+    assert broken_health.actual["fallbacks"] == 1
+
+    class WorkingClient:
+        async def has_rerank(self):
+            return True
+
+        async def rerank(self, query, texts):
+            return [0.25 for _ in texts]
+
+    working = RerankTrackingClient(WorkingClient())
+    assert await working.has_rerank() is True
+    assert await working.rerank("synthetic", ["doc"]) == [0.25]
+    assert working.actual["status"] == "executed"
+    assert working.actual["executed"] is True
+    assert working.actual["calls"] == 1
+    assert working.actual["fallbacks"] == 0
