@@ -99,7 +99,7 @@ class SearchResult:
     content: str  # 摘要，截断前 200 字符
     node_type: str
     score: float | None
-    source: str  # "vector" / "fulltext" / "graph" / "fused"
+    source: str  # "vector" / "fulltext" / "exact" / "graph" / "fused"
     properties: dict[str, Any]
     tags: list[str]
     # 图遍历上下文（仅 get_requirement_context 路径填充，其他来源为 None）：
@@ -113,7 +113,7 @@ class SearchResult:
     version: int | None = None  # 节点版本号
     vector_generated_at: str | None = None  # 向量生成时间（ISO 8601）
     data_age_hours: float | None = None  # 数据年龄（小时）
-    # 分数口径：vector=向量余弦（可用阈值比较）；fulltext=仅全文命中（RRF 分，无余弦）
+    # 分数口径：vector=向量余弦；fulltext/exact=对应确定性命中保留的 RRF 分（无余弦）
     score_kind: str | None = None
 
     # 注意：fused 结果的 score 为向量余弦分（0~1，来自 vector 引擎），便于判相关性；
@@ -135,15 +135,17 @@ def _apply_min_score(
     fused: list[SearchResult],
     fulltext_results: list[SearchResult],
     min_score: float | None,
+    exact_results: list[SearchResult] | None = None,
 ) -> list[SearchResult]:
-    """在最终截断前过滤纯向量低分候选；确定性全文命中始终豁免。"""
+    """在最终截断前过滤纯向量低分候选；确定性全文/Exact 命中始终豁免。"""
     if min_score is None:
         return fused
-    fulltext_ids = {result.node_id for result in fulltext_results}
+    exempt_ids = {result.node_id for result in fulltext_results}
+    exempt_ids.update(result.node_id for result in exact_results or [])
     return [
         result
         for result in fused
-        if result.node_id in fulltext_ids
+        if result.node_id in exempt_ids
         or result.score_kind != "vector"
         or (result.score is not None and result.score >= min_score)
     ]
@@ -152,6 +154,7 @@ def _apply_min_score(
 def _apply_vector_scores(
     fused: list[SearchResult],
     vector_results: list[SearchResult],
+    exact_results: list[SearchResult] | None = None,
 ) -> list[SearchResult]:
     """将融合结果的 score 替换为对应节点的向量余弦分（0~1）。
 
@@ -161,9 +164,12 @@ def _apply_vector_scores(
     vector_score_map = {
         r.node_id: r.score for r in vector_results if r.score is not None
     }
+    exact_ids = {result.node_id for result in exact_results or []}
     return [
         replace(r, score=vector_score_map[r.node_id], score_kind="vector")
         if r.node_id in vector_score_map
+        else replace(r, score_kind="exact")
+        if r.node_id in exact_ids
         else replace(r, score_kind="fulltext")
         for r in fused
     ]
@@ -286,6 +292,7 @@ async def hybrid_search(
     fulltext_query: str | None = None,
     query_vector: list[float] | None = None,
     min_score: float | None = None,
+    exact_terms: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """并行三引擎混合检索。
 
@@ -356,6 +363,19 @@ async def hybrid_search(
         _observe_engine("vector", time.time() - t)
         return result
 
+    async def _exact_task() -> list[SearchResult]:
+        if not exact_terms:
+            return []
+        from mem_lake.search.exact import ExactIdentifierSearcher
+
+        t = time.time()
+        async with AsyncSessionLocal() as s:
+            result = await ExactIdentifierSearcher().search(
+                s, exact_terms, top_k=top_k, filters=filters
+            )
+        _observe_engine("exact", time.time() - t)
+        return result
+
     async def _fulltext_task() -> list[SearchResult]:
         t = time.time()
         async with AsyncSessionLocal() as s:
@@ -384,16 +404,18 @@ async def hybrid_search(
     raw_results = await asyncio.gather(
         _vector_task(),
         query_vector_task,
+        _exact_task(),
         _fulltext_task(),
         _graph_task(),
         _fulltext_tsquery_task(),
         return_exceptions=True,
     )
-    vector_raw, embed_raw, fulltext_raw, graph_raw, tsquery_raw = raw_results
+    vector_raw, embed_raw, exact_raw, fulltext_raw, graph_raw, tsquery_raw = raw_results
     degraded: dict[str, str] = {}
 
     vector_results = _unwrap_engine_result(vector_raw, "vector", degraded)
     _unwrap_engine_result(embed_raw, "embed", degraded)
+    exact_results = _unwrap_engine_result(exact_raw, "exact", degraded)
     fulltext_results = _unwrap_engine_result(fulltext_raw, "fulltext", degraded)
     graph_results = _unwrap_engine_result(graph_raw, "graph", degraded)
     fulltext_tsquery = tsquery_raw if isinstance(tsquery_raw, str) else ""
@@ -408,7 +430,7 @@ async def hybrid_search(
     # 向量与全文 RRF 融合。过滤前池取输入列表总长度（节点并集安全上界），
     # 避免第三路召回加入后按固定倍数提前丢候选；最终仍由 _apply_rerank 收口 top_n。
     t_fuse = time.time()
-    result_lists = [vector_results, fulltext_results]
+    result_lists = [vector_results, fulltext_results, exact_results]
     fused_pool = rrf_fuse(
         result_lists, k=60, top_n=sum(len(results) for results in result_lists)
     )
@@ -417,9 +439,9 @@ async def hybrid_search(
     # check_requirement_conflicts 用 r.score >= threshold(0.85) 过滤时 RRF 小数
     # 永远不触发的问题。排序仍由 RRF 决定（fused_sorted 已按 RRF 排好），此处仅
     # 替换展示/阈值用的 score；无向量分（仅全文命中）的节点保留原 RRF 分。
-    fused_pool = _apply_vector_scores(fused_pool, vector_results)
+    fused_pool = _apply_vector_scores(fused_pool, vector_results, exact_results)
     # 阈值过滤在完整候选池形成后、Reranker/top_n 前执行，后续合格候选可以补位。
-    fused_pool = _apply_min_score(fused_pool, fulltext_results, min_score)
+    fused_pool = _apply_min_score(fused_pool, fulltext_results, min_score, exact_results)
     fused = fused_pool
     SEARCH_PHASE_DURATION.labels(phase="fuse").observe(time.time() - t_fuse)
 
@@ -436,6 +458,7 @@ async def hybrid_search(
         "fused_pool": fused_pool,
         "vector": vector_results,
         "fulltext": fulltext_results,
+        "exact": exact_results,
         "graph": graph_results,
         "fulltext_tsquery": fulltext_tsquery,
         # 空 dict 表示全部引擎正常；非空时调用方应标记 degraded 并谨慎解释结果。

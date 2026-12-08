@@ -59,6 +59,7 @@ from mem_lake.knowledge.repository import (
 from mem_lake.knowledge.schema import NODE_TYPES, SchemaValidationError
 from mem_lake.search.filters import FilterSpec
 from mem_lake.search.fusion import SearchResult, hybrid_search
+from mem_lake.search.query_plan import build_query_plan
 from mem_lake.search.tag_expansion import expand_tags_for_project
 
 if TYPE_CHECKING:
@@ -83,7 +84,7 @@ class SearchItemOutput(CompactOutputModel):
     content: str = Field(default="", description="摘要（fields 未裁剪时返回）")
     node_type: str = Field(description="类型")
     score: float | None = Field(
-        description="向量命中时为余弦分；纯全文命中时保留 RRF 分；非正确率"
+        description="向量命中时为余弦分；纯全文/Exact 命中时保留 RRF 分；非正确率"
     )
     vector_score: float | None = Field(default=None, description="向量余弦分")
     vector_ready: bool = Field(
@@ -364,6 +365,7 @@ def register_search_tools(mcp: FastMCP) -> None:
         用于实现/方案/数据源/踩坑检索。query 用“业务实体+动作或实现名”
         （如“对账取数”“ReconQueryService”“medical_settlement_flow”），
         不要写“对账明细的数据源是什么”这类完整问句；查实现优先于查需求标题。
+        高置信类名/函数名/路径会自动增加 Exact 精确召回，与向量/全文共同融合。
 
         scope 三态：传 project_id 检索单项目；传 system_id 检索该系统下全部项目
         （症状式检索的推荐用法——踩坑/方案跨项目可见）；均不传按 Key 绑定
@@ -822,6 +824,8 @@ async def _run_hybrid_search(
     # 引擎候选池联动 top_n（clamp 上限 500，防极端 top_n 拖库）。
     engine_top_k = min(max(top_n, 50), 500)
 
+    query_plan = build_query_plan(query, _build_fulltext_query(query, match_mode))
+
     # hybrid_search 内部为每引擎自建独立 session（AsyncSession 非并发安全）
     result = await hybrid_search(
         query=query,
@@ -830,8 +834,9 @@ async def _run_hybrid_search(
         top_k=engine_top_k,
         top_n=top_n,
         filters=filters,
-        fulltext_query=_build_fulltext_query(query, match_mode),
+        fulltext_query=query_plan.keyword_query,
         min_score=min_score,
+        exact_terms=query_plan.exact_terms if "CodeSnippet" in node_types else (),
     )
 
     # 向量 cosine 分仅用于出参；min_score 已在 fusion 完整候选池中应用。

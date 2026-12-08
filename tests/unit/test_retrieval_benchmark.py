@@ -443,6 +443,42 @@ def test_ablation_filters_before_rerank_and_backfills(tmp_path):
     assert variants["rrf"]["candidates"] == 3
 
 
+def test_ablation_exact_hit_exempts_min_score(tmp_path):
+    from mem_lake.search.fusion import SearchResult
+
+    row = _query_dict()
+    row["top_n"] = 2
+    query = load_dataset_from_dicts([row], tmp_path).queries[0]
+    exact_id = UUID("00000000-0000-4000-8000-000000000201")
+    low_id = UUID("00000000-0000-4000-8000-000000000202")
+
+    def hit(node_id, score, source):
+        return SearchResult(
+            node_id=node_id,
+            title=str(node_id),
+            content="synthetic",
+            node_type="CodeSnippet",
+            score=score,
+            source=source,
+            properties={},
+            tags=[],
+        )
+
+    exact = [hit(exact_id, None, "exact")]
+    variants = assemble_ablation_rankings(
+        query,
+        [hit(low_id, 0.1, "vector")],
+        [],
+        exact_results=exact,
+        reranked=[hit(exact_id, None, "fused")],
+    )
+
+    assert [str(item.node_id) for item in variants["exact"]["hits"]] == [str(exact_id)]
+    assert [str(item.node_id) for item in variants["rrf"]["hits"]] == [str(exact_id)]
+    assert variants["rrf"]["candidates"] == 1
+    assert variants["rrf"]["hits"][0].score_kind == "exact"
+
+
 @pytest.mark.asyncio
 async def test_rerank_tracker_counts_real_calls_successes_and_fallbacks():
     class UnavailableClient:

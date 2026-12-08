@@ -77,6 +77,28 @@ async def test_fulltext_migration_upgrade_downgrade_roundtrip(init_tables):
         assert _matches(database_url, node_id, "zz_migration_identifier")
         assert _matches(database_url, node_id, "zz_migration_path")
 
+        _alembic(database_url, "upgrade", "0010_code_id_idx")
+        with psycopg.connect(database_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT indexname FROM pg_indexes WHERE tablename = 'knowledge_node' "
+                    "AND indexname IN ('idx_node_code_name', 'idx_node_code_path') ORDER BY indexname"
+                )
+                assert [row[0] for row in cur.fetchall()] == [
+                    "idx_node_code_name",
+                    "idx_node_code_path",
+                ]
+
+        # 回退必须按 0010→0009→0008；0010 索引先行清除。
+        _alembic(database_url, "downgrade", "0009_expand_fts")
+        with psycopg.connect(database_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT count(*) FROM pg_indexes WHERE tablename = 'knowledge_node' "
+                    "AND indexname IN ('idx_node_code_name', 'idx_node_code_path')"
+                )
+                assert cur.fetchone()[0] == 0
+
         _alembic(database_url, "downgrade", "0008_audit_action_idx")
         assert not _matches(database_url, node_id, "zz_migration_identifier")
         with psycopg.connect(database_url) as conn:

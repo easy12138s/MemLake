@@ -367,6 +367,142 @@ class TestVectorSearch:
         assert all(r.title.startswith("仓储库存盘点") for r in results)
 
 
+# ============ ExactIdentifierSearcher 测试 ============
+
+
+class TestExactIdentifierSearch:
+    """代码标识符确定性检索，不依赖分词或向量。"""
+
+    async def test_exact_matches_name_path_and_signature_prefix(
+        self, db_session, graph_store, mock_embedding_client, knowledge_helpers
+    ):
+        from mem_lake.search.exact import ExactIdentifierSearcher
+
+        pid = uuid.uuid4()
+        node = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=pid,
+            node_type="CodeSnippet",
+            title="普通标题",
+            content="普通正文",
+            properties={
+                **knowledge_helpers["CodeSnippet"](),
+                "name": "MedicalSettlementService",
+                "file_path": "medical/settlement/service.py",
+                "signature": "settle(...)",
+            },
+            tags=[],
+            created_by="ak_test",
+        )
+        searcher = ExactIdentifierSearcher()
+        filters = FilterSpec(project_id=pid)
+
+        for term in ("MedicalSettlementService", "medical/settlement/service.py", "settle"):
+            results = await searcher.search(db_session, (term,), 10, filters)
+            assert [result.node_id for result in results] == [node.id]
+            assert results[0].source == "exact"
+            assert results[0].score_kind == "exact"
+            assert results[0].score is None
+
+        assert await searcher.search(db_session, ("settleX",), 10, filters) == []
+
+    async def test_exact_scope_filters_and_deterministic_ranking(
+        self, db_session, graph_store, mock_embedding_client, knowledge_helpers
+    ):
+        from mem_lake.search.exact import ExactIdentifierSearcher
+
+        pid = uuid.uuid4()
+        props = knowledge_helpers["CodeSnippet"]()
+
+        async def seed(project_id, name, file_path, deleted=False):
+            node = await create_node(
+                db_session,
+                graph_store=graph_store,
+                embedding_client=mock_embedding_client,
+                project_id=project_id,
+                node_type="CodeSnippet",
+                title=name,
+                content="普通正文",
+                properties={**props, "name": name, "file_path": file_path},
+                tags=[],
+                created_by="ak_test",
+            )
+            if deleted:
+                node.is_deleted = True
+                await db_session.flush()
+            return node
+
+        one = await seed(pid, "AlphaService", "modules/other.py")
+        two = await seed(pid, "AlphaService", "modules/alpha.py")
+        await seed(uuid.uuid4(), "AlphaService", "modules/alpha.py")
+        await seed(pid, "AlphaService", "modules/alpha.py", deleted=True)
+
+        results = await ExactIdentifierSearcher().search(
+            db_session,
+            ("AlphaService", "modules/alpha.py"),
+            10,
+            FilterSpec(project_id=pid),
+        )
+
+        assert [result.node_id for result in results] == [two.id, one.id]
+
+
+    async def test_hybrid_exact_contribution_isolated_from_other_engines(
+        self, db_session, graph_store, mock_embedding_client, knowledge_helpers, monkeypatch
+    ):
+        """vector/fulltext 受控为空时，Exact 仍召回且融合 source/score 语义正确。"""
+        from mem_lake.search.fulltext import FullTextSearcher
+        from mem_lake.search.vector import VectorSearcher
+
+        pid = uuid.uuid4()
+        node = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=pid,
+            node_type="CodeSnippet",
+            title="普通标题",
+            content="普通正文",
+            properties={
+                **knowledge_helpers["CodeSnippet"](),
+                "name": "ZzExactOnlyIdentifier",
+            },
+            tags=[],
+            created_by="ak_test",
+        )
+        await db_session.commit()
+
+        async def no_vector(*_args, **_kwargs):
+            return []
+
+        async def no_fulltext(*_args, **_kwargs):
+            return []
+
+        monkeypatch.setattr(VectorSearcher, "search_by_vector", no_vector)
+        monkeypatch.setattr(FullTextSearcher, "search", no_fulltext)
+        try:
+            result = await hybrid_search(
+                query="ZzExactOnlyIdentifier",
+                embedding_client=mock_embedding_client,
+                graph_store=graph_store,
+                top_n=10,
+                min_score=0.99,
+                filters=FilterSpec(project_id=pid),
+                exact_terms=("ZzExactOnlyIdentifier",),
+            )
+
+            assert [item.node_id for item in result["exact"]] == [node.id]
+            assert [item.node_id for item in result["fused"]] == [node.id]
+            assert result["fused"][0].source == "fused"
+            assert result["fused"][0].score_kind == "exact"
+            # exact-only 保留 RRF 分，不伪装成向量余弦。
+            assert result["fused"][0].score == 1 / 61
+        finally:
+            await _cleanup_project_data(db_session, graph_store, pid)
+
+
 # ============ FullTextSearcher 测试 ============
 
 

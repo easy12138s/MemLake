@@ -305,6 +305,41 @@ class TestRunHybridSearchContract:
         assert out.fused[0].vector_ready is True
 
 
+async def test_code_query_wires_exact_terms_without_rewriting_semantic_query(monkeypatch):
+    """代码工具自动提取标识符，原始 query 与 match_mode 关键词路径保持独立。"""
+    from types import SimpleNamespace
+
+    from mem_lake.gateway.tools import search_tools
+
+    captured = {}
+
+    async def fake_hybrid(**kw):
+        captured.update(kw)
+        return {"fused": [], "fused_pool": [], "vector": [], "fulltext": [], "exact": []}
+
+    monkeypatch.setattr(
+        search_tools,
+        "get_lifespan_context",
+        lambda: SimpleNamespace(embedding_client=None, graph_store=None),
+    )
+    monkeypatch.setattr(search_tools, "hybrid_search", fake_hybrid)
+
+    out = await search_tools._run_hybrid_search(
+        project_id=uuid.uuid4(),
+        query="排查 MedicalSettlementService mdtrt_id",
+        node_types=("CodeSnippet",),
+        top_n=10,
+        tags=None,
+        min_score=None,
+        match_mode="any",
+    )
+
+    assert out.returned == 0
+    assert captured["query"] == "排查 MedicalSettlementService mdtrt_id"
+    assert captured["fulltext_query"] == "排查 OR MedicalSettlementService OR mdtrt_id"
+    assert captured["exact_terms"] == ("MedicalSettlementService", "mdtrt_id")
+
+
 # ============================================================================
 # match_mode 拆词 / tsquery lexeme 解析（批次二：召回稳定性）
 # ============================================================================

@@ -183,3 +183,128 @@ async def test_hybrid_search_none_min_score_preserves_existing_order(monkeypatch
 
     assert [r.node_id for r in result["fused"]] == [a, b]
     assert len(result["fused_pool"]) == 3
+
+
+async def test_hybrid_search_third_list_does_not_truncate_pool(monkeypatch):
+    """第三路 Exact 的唯一节点超过 2×top_k 时仍完整进入融合池。"""
+    from unittest.mock import AsyncMock
+
+    from mem_lake.search import fusion
+    from mem_lake.search.exact import ExactIdentifierSearcher
+    from mem_lake.search.fulltext import FullTextSearcher
+    from mem_lake.search.vector import VectorSearcher
+
+    a, b, c = (uuid.uuid4() for _ in range(3))
+
+    async def fake_vector(_self, _session, _query_vector, *, top_k, filters):
+        return [_make(b, 0.2)]
+
+    async def fake_fulltext(_self, _session, _query, _top_k, _filters):
+        return [_make(c, 0.1, "fulltext")]
+
+    async def fake_exact(_self, _session, terms, top_k, filters):
+        assert terms == ("ExactService",)
+        assert top_k == 1
+        return [_make(a, None, "exact")]
+
+    async def fake_explain(_self, _session, _query):
+        return ""
+
+    async def fake_rerank(pool, _client, top_n, _query, **_kwargs):
+        return pool[:top_n]
+
+    class FakeSessionFactory:
+        def __call__(self):
+            return self
+
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            return None
+
+    monkeypatch.setattr(VectorSearcher, "search_by_vector", fake_vector)
+    monkeypatch.setattr(FullTextSearcher, "search", fake_fulltext)
+    monkeypatch.setattr(FullTextSearcher, "explain", fake_explain)
+    monkeypatch.setattr(ExactIdentifierSearcher, "search", fake_exact)
+    monkeypatch.setattr(fusion, "_apply_rerank", fake_rerank)
+    monkeypatch.setattr(fusion, "AsyncSessionLocal", FakeSessionFactory())
+    client = AsyncMock()
+    client.embed_one = AsyncMock(return_value=[1.0, 0.0])
+
+    result = await fusion.hybrid_search(
+        query="q",
+        embedding_client=client,
+        graph_store=object(),
+        top_k=1,
+        top_n=5,
+        exact_terms=("ExactService",),
+    )
+
+    assert len(result["fused_pool"]) == 3
+    assert {r.node_id for r in result["fused"]} == {a, b, c}
+    assert result["exact"][0].source == "exact"
+
+
+async def test_hybrid_search_exact_hit_exempt_and_score_kind(monkeypatch):
+    """Exact 命中豁免阈值；融合 source 不变，score_kind 只描述当前分数。"""
+    from unittest.mock import AsyncMock
+
+    from mem_lake.search import fusion
+    from mem_lake.search.exact import ExactIdentifierSearcher
+    from mem_lake.search.fulltext import FullTextSearcher
+    from mem_lake.search.vector import VectorSearcher
+
+    a, b, c, d = (uuid.uuid4() for _ in range(4))
+
+    async def fake_vector(_self, _session, _query_vector, *, top_k, filters):
+        return [_make(a, 0.1), _make(b, 0.1)]
+
+    async def fake_fulltext(_self, _session, _query, _top_k, _filters):
+        return [_make(c, 0.1, "fulltext")]
+
+    async def fake_exact(_self, _session, terms, top_k, filters):
+        return [_make(a, None, "exact"), _make(d, None, "exact")]
+
+    async def fake_explain(_self, _session, _query):
+        return ""
+
+    async def fake_rerank(pool, _client, top_n, _query, **_kwargs):
+        return pool[:top_n]
+
+    class FakeSessionFactory:
+        def __call__(self):
+            return self
+
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            return None
+
+    monkeypatch.setattr(VectorSearcher, "search_by_vector", fake_vector)
+    monkeypatch.setattr(FullTextSearcher, "search", fake_fulltext)
+    monkeypatch.setattr(FullTextSearcher, "explain", fake_explain)
+    monkeypatch.setattr(ExactIdentifierSearcher, "search", fake_exact)
+    monkeypatch.setattr(fusion, "_apply_rerank", fake_rerank)
+    monkeypatch.setattr(fusion, "AsyncSessionLocal", FakeSessionFactory())
+    client = AsyncMock()
+    client.embed_one = AsyncMock(return_value=[1.0, 0.0])
+
+    result = await fusion.hybrid_search(
+        query="q",
+        embedding_client=client,
+        graph_store=object(),
+        top_k=2,
+        top_n=10,
+        min_score=0.5,
+        exact_terms=("ExactService",),
+    )
+
+    by_id = {r.node_id: r for r in result["fused_pool"]}
+    assert b not in by_id
+    assert by_id[a].score_kind == "vector"
+    assert by_id[a].score == 0.1
+    assert by_id[d].score_kind == "exact"
+    assert by_id[c].score_kind == "fulltext"
+    assert all(r.source == "fused" for r in by_id.values())

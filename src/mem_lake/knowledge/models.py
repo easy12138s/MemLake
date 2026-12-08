@@ -147,6 +147,16 @@ class KnowledgeNode(Base):
         Index("idx_node_project_tags", "tags", postgresql_using="gin"),
         Index("idx_node_tsv", "content_tsv", postgresql_using="gin"),
         Index("idx_node_requirement_key", "requirement_key"),
+        Index(
+            "idx_node_code_name",
+            text("(properties->>'name')"),
+            postgresql_where=text("type = 'CodeSnippet'"),
+        ),
+        Index(
+            "idx_node_code_path",
+            text("(properties->>'file_path')"),
+            postgresql_where=text("type = 'CodeSnippet'"),
+        ),
         # 需求主键按 system 唯一（仅对非空 requirement_key 生效；其它类型该列为 NULL 不参与）
         UniqueConstraint(
             "system_id",

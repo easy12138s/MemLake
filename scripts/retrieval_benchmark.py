@@ -549,14 +549,20 @@ async def run_mcp_queries(
     return rows
 
 
-def _fuse_pool(vector_results: list[Any], fulltext_results: list[Any]) -> list[Any]:
+def _fuse_pool(
+    vector_results: list[Any],
+    fulltext_results: list[Any],
+    exact_results: list[Any] | None = None,
+) -> list[Any]:
     from mem_lake.search.fusion import _apply_vector_scores, rrf_fuse
 
     result_lists = [vector_results, fulltext_results]
+    if exact_results is not None:
+        result_lists.append(exact_results)
     pool = rrf_fuse(
         result_lists, k=60, top_n=sum(len(results) for results in result_lists)
     )
-    return _apply_vector_scores(pool, vector_results)
+    return _apply_vector_scores(pool, vector_results, exact_results)
 
 
 def _filter_ablation_pool(
@@ -564,6 +570,7 @@ def _filter_ablation_pool(
     pool: list[Any],
     vector_results: list[Any],
     fulltext_results: list[Any],
+    exact_results: list[Any] | None = None,
 ) -> list[Any]:
     """复现 fusion：完整融合池形成后、Reranker/top_n 前应用阈值。"""
     if query.min_score is None:
@@ -571,11 +578,12 @@ def _filter_ablation_pool(
     vector_scores = {
         result.node_id: result.score for result in vector_results if result.score is not None
     }
-    fulltext_ids = {result.node_id for result in fulltext_results}
+    exempt_ids = {result.node_id for result in fulltext_results}
+    exempt_ids.update(result.node_id for result in exact_results or [])
     return [
         result
         for result in pool
-        if result.node_id in fulltext_ids
+        if result.node_id in exempt_ids
         or result.node_id not in vector_scores
         or vector_scores[result.node_id] >= query.min_score
     ]
@@ -586,11 +594,16 @@ def assemble_ablation_rankings(
     vector_results: list[Any],
     fulltext_results: list[Any],
     *,
+    exact_results: list[Any] | None = None,
     reranked: Sequence[Any],
 ) -> dict[str, dict[str, Any]]:
     """复现阈值/最终 top_n，分别保留 fused_pool 与 candidates 口径。"""
     pool = _filter_ablation_pool(
-        query, _fuse_pool(vector_results, fulltext_results), vector_results, fulltext_results
+        query,
+        _fuse_pool(vector_results, fulltext_results, exact_results),
+        vector_results,
+        fulltext_results,
+        exact_results,
     )
     vector_scores = {
         result.node_id: result.score for result in vector_results if result.score is not None
@@ -614,7 +627,14 @@ def assemble_ablation_rankings(
     vector_candidates = sum(1 for result in vector_results if passes(result, fulltext_exempt=False))
     candidates = len(pool)
     basis = "fused_pool/candidates=min_score过滤后、top_n截断前的已检索候选池"
+    exact_results = exact_results or []
     return {
+        "exact": {
+            "hits": list(exact_results[: query.top_n]),
+            "fused_pool": len(exact_results),
+            "candidates": len(exact_results),
+            "candidate_basis": "exact候选池；确定性标识符命中豁免min_score",
+        },
         "vector": {
             "hits": final(vector_results[: query.top_n], fulltext_exempt=False),
             "fused_pool": len(vector_results),
@@ -810,9 +830,11 @@ async def run_ablation_queries(
     from mem_lake.embedding.client import EmbeddingClient
     from mem_lake.gateway.tools.search_tools import _build_fulltext_query
     from mem_lake.knowledge.repository import get_system_project_ids
+    from mem_lake.search.exact import ExactIdentifierSearcher
     from mem_lake.search.filters import FilterSpec
     from mem_lake.search.fulltext import FullTextSearcher
     from mem_lake.search.fusion import _apply_rerank, _load_full_contents
+    from mem_lake.search.query_plan import build_query_plan
     from mem_lake.search.vector import VectorSearcher
 
     if reranker_enabled and not reranker_model:
@@ -872,11 +894,24 @@ async def run_ablation_queries(
             except Exception as exc:  # noqa: BLE001 - 与 hybrid_search 一样按引擎降级
                 vector_results = []
                 degraded["vector"] = type(exc).__name__
-            fulltext_query = _build_fulltext_query(query.query, query.match_mode)
+            query_plan = build_query_plan(
+                query.query, _build_fulltext_query(query.query, query.match_mode)
+            )
+            exact_terms = (
+                query_plan.exact_terms if query.tool == "search_code_snippets" else ()
+            )
+            try:
+                async with session_factory() as session:
+                    exact_results = await ExactIdentifierSearcher().search(
+                        session, exact_terms, engine_top_k(query.top_n), filters
+                    )
+            except Exception as exc:  # noqa: BLE001
+                exact_results = []
+                degraded["exact"] = type(exc).__name__
             try:
                 async with session_factory() as session:
                     fulltext_results = await fulltext_searcher.search(
-                        session, fulltext_query, engine_top_k(query.top_n), filters
+                        session, query_plan.keyword_query, engine_top_k(query.top_n), filters
                     )
             except Exception as exc:  # noqa: BLE001
                 fulltext_results = []
@@ -884,9 +919,10 @@ async def run_ablation_queries(
 
             pool = _filter_ablation_pool(
                 query,
-                _fuse_pool(vector_results, fulltext_results),
+                _fuse_pool(vector_results, fulltext_results, exact_results),
                 vector_results,
                 fulltext_results,
+                exact_results,
             )
             before_rerank = tracker.actual
 
@@ -899,7 +935,11 @@ async def run_ablation_queries(
             after_rerank = tracker.actual
             reranker_actual = _reranker_delta(before_rerank, after_rerank, reranker_enabled)
             variants = assemble_ablation_rankings(
-                query, vector_results, fulltext_results, reranked=reranked
+                query,
+                vector_results,
+                fulltext_results,
+                exact_results=exact_results,
+                reranked=reranked,
             )
             latency_ms = (time.perf_counter() - started) * 1000
             for variant, values in variants.items():
@@ -939,7 +979,7 @@ def _variant_report(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "metrics": aggregate_metrics([row for row in rows if row["variant"] == variant]),
             "queries": [row for row in rows if row["variant"] == variant],
         }
-        for variant in ("vector", "fulltext", "rrf", "rrf_rerank")
+        for variant in ("exact", "vector", "fulltext", "rrf", "rrf_rerank")
     }
 
 

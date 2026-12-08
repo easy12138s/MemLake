@@ -36,3 +36,14 @@ def test_approval_batch_submission_index_name_matches_migration():
 
     assert "idx_approval_batch_submission" in names
     assert "ix_approval_batch_submission_id" not in names
+
+
+def test_code_identifier_indexes_match_0010_contract():
+    """create_all 与 0010 必须拥有同名、同条件的 CodeSnippet 部分索引。"""
+    from mem_lake.knowledge.models import KnowledgeNode
+
+    indexes = {index.name: index for index in KnowledgeNode.__table__.indexes}
+    assert {"idx_node_code_name", "idx_node_code_path"} <= set(indexes)
+    for name in ("idx_node_code_name", "idx_node_code_path"):
+        where = indexes[name].dialect_options["postgresql"]["where"]
+        assert str(where) == "type = 'CodeSnippet'"
