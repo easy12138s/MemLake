@@ -19,6 +19,7 @@ from prometheus_client import (
     generate_latest,
 )
 from pydantic import BaseModel
+from rerank_tokens import truncate_rerank_pair
 
 # provider 分流：local（本地 sentence-transformers 推理，默认）／ remote（OpenAI 兼容 API 转发）
 PROVIDER = os.environ.get("EMBEDDING_PROVIDER", "local")
@@ -350,12 +351,20 @@ def _rerank_impl(req: RerankRequest) -> RerankResponse:
         raise HTTPException(status_code=503, detail="rerank 模型未加载")
     if not req.texts:
         return RerankResponse(scores=[], order=[])
-    texts = [_truncate_to_tokens(t) for t in req.texts]
-    if len(texts) > MAX_EMBED_TEXTS:
+    if len(req.texts) > MAX_EMBED_TEXTS:
         raise HTTPException(
             status_code=422, detail=f"texts 数量超过上限 {MAX_EMBED_TEXTS}"
         )
-    pairs = [(req.query, t) for t in texts]
+    max_length = int(getattr(_reranker, "max_length", 512) or 512)
+    try:
+        pairs = [
+            truncate_rerank_pair(
+                _reranker.tokenizer, req.query, text, max_length=max_length
+            )
+            for text in req.texts
+        ]
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     # predict 返回数组：bge-reranker-base 为一维标量 (N,)，部分模型为 (N,1)。
     # ravel() 统一展平为标量后取 float，兼容两种形状。
     pred = np.asarray(_reranker.predict(pairs)).ravel()

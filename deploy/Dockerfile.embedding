@@ -67,6 +67,7 @@ RUN if [ "$EMBEDDING_PROVIDER" != "remote" ] && [ "$DOWNLOAD_RERANK_MODEL" = "tr
 WORKDIR /app
 COPY embedding_server.py /app/
 COPY embedding_remote.py /app/
+COPY rerank_tokens.py /app/
 
 # /metrics Prometheus 指标 + 结构化日志（structlog，与 mem-lake 网关同构）依赖。
 # 独立 RUN：不改动上方模型下载层，构建复用层缓存，避免安装依赖导致已下载模型层失效重下。

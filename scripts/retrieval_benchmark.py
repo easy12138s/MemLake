@@ -786,7 +786,7 @@ async def run_ablation_queries(
     from mem_lake.knowledge.repository import get_system_project_ids
     from mem_lake.search.filters import FilterSpec
     from mem_lake.search.fulltext import FullTextSearcher
-    from mem_lake.search.fusion import _apply_rerank
+    from mem_lake.search.fusion import _apply_rerank, _load_full_contents
     from mem_lake.search.vector import VectorSearcher
 
     if reranker_enabled and not reranker_model:
@@ -858,7 +858,13 @@ async def run_ablation_queries(
 
             pool = _fuse_pool(vector_results, fulltext_results, engine_top_k(query.top_n))
             before_rerank = tracker.actual
-            reranked = await _apply_rerank(pool, tracker, query.top_n, query.query)
+
+            async def load_contents(node_ids: list[uuid.UUID]) -> dict[uuid.UUID, str]:
+                return await _load_full_contents(node_ids, session_factory=session_factory)
+
+            reranked = await _apply_rerank(
+                pool, tracker, query.top_n, query.query, content_loader=load_contents
+            )
             after_rerank = tracker.actual
             reranker_actual = _reranker_delta(before_rerank, after_rerank, reranker_enabled)
             variants = assemble_ablation_rankings(

@@ -703,6 +703,68 @@ class TestHybridSearch:
         finally:
             await _cleanup_project_data(db_session, graph_store, pid)
 
+    async def test_hybrid_search_rerank_uses_full_content_and_properties(
+        self,
+        db_session,
+        graph_store,
+        mock_embedding_client,
+        knowledge_helpers,
+        monkeypatch,
+    ):
+        """生产 hybrid 路径默认批量补读正文，并将关键属性交给精排。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        pid = uuid.uuid4()
+        full_content = "前" * 250 + "正文后段的结算撤销规则"
+        node = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=pid,
+            node_type="CodeSnippet",
+            title="医保结算服务",
+            content=full_content,
+            properties={
+                **knowledge_helpers["CodeSnippet"](),
+                "name": "MedicalSettlementService",
+                "file_path": "medical/settlement/service.py",
+                "signature": "settle(...)",
+            },
+            tags=["结算"],
+            created_by="ak_test",
+        )
+        await db_session.commit()
+        monkeypatch.setattr(
+            "mem_lake.search.fusion.get_settings",
+            lambda: SimpleNamespace(
+                ENABLE_RERANK=True,
+                RERANK_MODEL_PATH="/models/test-reranker",
+                RERANK_TOP_K=10,
+            ),
+        )
+        mock_embedding_client.has_rerank = AsyncMock(return_value=True)
+        mock_embedding_client.rerank = AsyncMock(return_value=[0.9])
+
+        try:
+            result = await hybrid_search(
+                query="结算",
+                embedding_client=mock_embedding_client,
+                graph_store=graph_store,
+                top_n=10,
+                filters=FilterSpec(project_id=pid),
+            )
+
+            assert node.id in {item.node_id for item in result["fused"]}
+            rerank_text = mock_embedding_client.rerank.call_args.args[1][0]
+            assert "正文后段的结算撤销规则" in rerank_text
+            assert "name: MedicalSettlementService" in rerank_text
+            assert "file_path: medical/settlement/service.py" in rerank_text
+            assert "signature: settle(...)" in rerank_text
+            assert "标签: 结算" in rerank_text
+        finally:
+            await _cleanup_project_data(db_session, graph_store, pid)
+
     async def test_hybrid_search_respects_top_n(
         self,
         db_session,

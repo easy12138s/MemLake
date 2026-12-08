@@ -15,6 +15,7 @@ import logging
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -28,8 +29,24 @@ from mem_lake.observability.metrics import (
     SEARCH_PHASE_DURATION,
 )
 from mem_lake.search.filters import FilterSpec
+from mem_lake.search.rerank_text import build_rerank_text
 
 logger = logging.getLogger("mem_lake.search.fusion")
+
+RerankContentLoader = Callable[[list[uuid.UUID]], Awaitable[dict[uuid.UUID, str]]]
+
+
+async def _load_full_contents(
+    node_ids: list[uuid.UUID], *, session_factory: Any = AsyncSessionLocal
+) -> dict[uuid.UUID, str]:
+    """按精排候选批量补读正文；调用方可注入只读 session factory。"""
+    if not node_ids:
+        return {}
+    from mem_lake.knowledge.repository import get_nodes_by_ids
+
+    async with session_factory() as session:
+        nodes = await get_nodes_by_ids(session, node_ids=node_ids, status="approved")
+    return {node.id: node.content for node in nodes}
 
 
 def _observe_engine(engine: str, seconds: float) -> None:
@@ -139,6 +156,8 @@ async def _apply_rerank(
     embedding_client: EmbeddingClient,
     top_n: int,
     query: str,
+    *,
+    content_loader: RerankContentLoader | None = None,
 ) -> list[SearchResult]:
     """对融合候选做 cross-encoder 精排（可选、可降级）。
 
@@ -158,9 +177,21 @@ async def _apply_rerank(
     try:
         if not await embedding_client.has_rerank():
             return fused[:top_n]
-        # 精排对象用 "标题\n正文"（标题在前，与 build_embed_text 的构造顺序对齐；
-        # 空正文退化为标题本身）。
-        texts = [f"{r.title}\n{r.content or ''}".strip() for r in rerank_candidate]
+        full_contents = (
+            await content_loader([r.node_id for r in rerank_candidate])
+            if content_loader is not None
+            else {}
+        )
+        texts = [
+            build_rerank_text(
+                node_type=r.node_type,
+                title=r.title,
+                content=full_contents.get(r.node_id, r.content),
+                properties=r.properties,
+                tags=r.tags,
+            )
+            for r in rerank_candidate
+        ]
         t_rerank = time.time()
         scores = await embedding_client.rerank(query, texts)
         SEARCH_PHASE_DURATION.labels(phase="rerank").observe(time.time() - t_rerank)
@@ -375,7 +406,9 @@ async def hybrid_search(
     # 精排（可降级）：服务启用 rerank 时，对融合候选做 cross-encoder 重排。
     # 排序改由精排分数决定，score 字段仍保留向量余弦分（与 "RRF 排序 + 向量 score" 的
     # 既有设计一致，不破坏冲突检测/阈值过滤语义）。服务不可用/未加载时静默回退 RRF 原序。
-    fused = await _apply_rerank(fused, embedding_client, top_n, query)
+    fused = await _apply_rerank(
+        fused, embedding_client, top_n, query, content_loader=_load_full_contents
+    )
 
     return {
         "fused": fused,
