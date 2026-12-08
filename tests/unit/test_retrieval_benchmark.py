@@ -406,6 +406,43 @@ def test_ablation_preserves_pool_candidate_and_final_top_n_distinctions(tmp_path
     assert variants["rrf_rerank"]["candidates"] == 2
 
 
+def test_ablation_filters_before_rerank_and_backfills(tmp_path):
+    from mem_lake.search.fusion import SearchResult
+
+    row = _query_dict()
+    row["top_n"] = 2
+    query = load_dataset_from_dicts([row], tmp_path).queries[0]
+    ids = [UUID(f"00000000-0000-4000-8000-00000000020{i}") for i in range(1, 5)]
+
+    def hit(node_id, score, source):
+        return SearchResult(
+            node_id=node_id,
+            title=str(node_id),
+            content="synthetic",
+            node_type="Requirement",
+            score=score,
+            source=source,
+            properties={},
+            tags=[],
+        )
+
+    a, b, c, d = ids
+    vector = [hit(a, 0.2, "vector"), hit(b, 0.1, "vector"), hit(c, 0.9, "vector"), hit(d, 0.8, "vector")]
+    fulltext = [hit(b, 0.1, "fulltext")]
+
+    variants = assemble_ablation_rankings(
+        query,
+        vector,
+        fulltext,
+        reranked=[hit(b, 0.1, "fused"), hit(c, 0.9, "fused"), hit(d, 0.8, "fused")],
+    )
+
+    assert [str(item.node_id) for item in variants["rrf"]["hits"]] == [str(b), str(c)]
+    assert [str(item.node_id) for item in variants["rrf_rerank"]["hits"]] == [str(b), str(c)]
+    assert variants["rrf"]["fused_pool"] == 3
+    assert variants["rrf"]["candidates"] == 3
+
+
 @pytest.mark.asyncio
 async def test_rerank_tracker_counts_real_calls_successes_and_fallbacks():
     class UnavailableClient:

@@ -274,8 +274,10 @@ class TestRunHybridSearchContract:
         vector_items = fused_items[:2]
 
         async def fake_hybrid(**kw):
+            assert kw["min_score"] == 0.9
             return {
-                "fused": fused_items,
+                "fused": [fused_items[2]],
+                "fused_pool": [fused_items[2]],
                 "vector": vector_items,
                 "fulltext": [],
                 "graph": [],
@@ -296,8 +298,7 @@ class TestRunHybridSearchContract:
             project_id=uuid.uuid4(), query="q", node_types=("Requirement",),
             top_n=10, tags=None, min_score=0.9,
         )
-        # 批次五语义：candidates_total = min_score 过滤后、截断前
-        # （mock 的 fused 被当作 pool 回退：3 条中 2 条低分向量命中被滤）
+        # candidates_total 直接使用 fusion 已过滤、未按 top_n 截断的 fused_pool。
         assert out.candidates_total == 1
         assert len(out.fused) == 1  # 仅纯全文命中保留
         assert out.returned == 1

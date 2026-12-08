@@ -64,3 +64,122 @@ def test_apply_vector_scores_marks_score_kind():
     by_id = {r.node_id: r for r in out}
     assert by_id[a].score_kind == "vector"
     assert by_id[b].score_kind == "fulltext"
+
+
+async def test_hybrid_search_filters_before_rerank_and_backfills_top_n(monkeypatch):
+    """低分纯向量被过滤后，后续高分候选必须补位；全文命中继续豁免。"""
+    from unittest.mock import AsyncMock
+
+    from mem_lake.search import fusion
+    from mem_lake.search.fulltext import FullTextSearcher
+    from mem_lake.search.vector import VectorSearcher
+
+    a, b, c, d = (uuid.uuid4() for _ in range(4))
+    vector_results = [
+        _make(a, 0.2),
+        _make(b, 0.1),
+        _make(c, 0.9),
+        _make(d, 0.8),
+    ]
+    fulltext_results = [_make(b, 0.1, "fulltext")]
+
+    async def fake_vector(_self, _session, _query_vector, *, top_k, filters):
+        assert top_k == 4
+        return vector_results
+
+    async def fake_fulltext(_self, _session, _query, _top_k, _filters):
+        return fulltext_results
+
+    async def fake_explain(_self, _session, _query):
+        return ""
+
+    rerank_pools = []
+
+    async def fake_rerank(pool, _client, top_n, _query, **_kwargs):
+        rerank_pools.append(pool)
+        return pool[:top_n]
+
+    class FakeSessionFactory:
+        def __call__(self):
+            return self
+
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            return None
+
+    monkeypatch.setattr(VectorSearcher, "search_by_vector", fake_vector)
+    monkeypatch.setattr(FullTextSearcher, "search", fake_fulltext)
+    monkeypatch.setattr(FullTextSearcher, "explain", fake_explain)
+    monkeypatch.setattr(fusion, "_apply_rerank", fake_rerank)
+    monkeypatch.setattr(fusion, "AsyncSessionLocal", FakeSessionFactory())
+    client = AsyncMock()
+    client.embed_one = AsyncMock(return_value=[1.0, 0.0])
+
+    result = await fusion.hybrid_search(
+        query="q",
+        embedding_client=client,
+        graph_store=object(),
+        top_k=4,
+        top_n=2,
+        min_score=0.5,
+    )
+
+    assert [r.node_id for r in result["fused"]] == [b, c]
+    assert [r.node_id for r in result["fused_pool"]] == [b, c, d]
+    assert [[r.node_id for r in pool] for pool in rerank_pools] == [[b, c, d]]
+
+
+async def test_hybrid_search_none_min_score_preserves_existing_order(monkeypatch):
+    """min_score=None 不改变其他调用方的候选池和 top_n 行为。"""
+    from unittest.mock import AsyncMock
+
+    from mem_lake.search import fusion
+    from mem_lake.search.fulltext import FullTextSearcher
+    from mem_lake.search.vector import VectorSearcher
+
+    a, b, c = (uuid.uuid4() for _ in range(3))
+    vector_results = [_make(a, 0.2), _make(b, 0.1), _make(c, 0.9)]
+
+    async def fake_vector(_self, _session, _query_vector, *, top_k, filters):
+        return vector_results
+
+    async def fake_fulltext(_self, _session, _query, _top_k, _filters):
+        return []
+
+    async def fake_explain(_self, _session, _query):
+        return ""
+
+    async def fake_rerank(pool, _client, top_n, _query, **_kwargs):
+        return pool[:top_n]
+
+    class FakeSessionFactory:
+        def __call__(self):
+            return self
+
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            return None
+
+    monkeypatch.setattr(VectorSearcher, "search_by_vector", fake_vector)
+    monkeypatch.setattr(FullTextSearcher, "search", fake_fulltext)
+    monkeypatch.setattr(FullTextSearcher, "explain", fake_explain)
+    monkeypatch.setattr(fusion, "_apply_rerank", fake_rerank)
+    monkeypatch.setattr(fusion, "AsyncSessionLocal", FakeSessionFactory())
+    client = AsyncMock()
+    client.embed_one = AsyncMock(return_value=[1.0, 0.0])
+
+    result = await fusion.hybrid_search(
+        query="q",
+        embedding_client=client,
+        graph_store=object(),
+        top_k=3,
+        top_n=2,
+        min_score=None,
+    )
+
+    assert [r.node_id for r in result["fused"]] == [a, b]
+    assert len(result["fused_pool"]) == 3

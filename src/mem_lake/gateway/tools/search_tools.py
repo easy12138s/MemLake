@@ -831,32 +831,19 @@ async def _run_hybrid_search(
         top_n=top_n,
         filters=filters,
         fulltext_query=_build_fulltext_query(query, match_mode),
+        min_score=min_score,
     )
 
-    # 向量 cosine 分映射，用于 min_score 过滤与 fused 结果附带 vector_score
+    # 向量 cosine 分仅用于出参；min_score 已在 fusion 完整候选池中应用。
     vector_score_map = {
         r.node_id: r.score for r in result.get("vector", []) if r.score is not None
     }
-    # 全文引擎命中集：min_score 豁免依据——有全文命中的节点不受阈值影响。
-    fulltext_ids = {r.node_id for r in result.get("fulltext", [])}
 
-    # candidates_total = min_score 过滤后、top_n 截断前的真实候选数
-    # ——从融合全量池（fused_pool）计数，与 top_n 无关。
+    # 固定 engine_top_k 时，candidates_total 独立于最终 top_n：它是过滤后、
+    # 截断前的已检索候选池数量，不是全库匹配总数。
     fused_pool = result.get("fused_pool") or result.get("fused", [])
-
-    def _passes(r: "SearchResult") -> bool:
-        # 仅过滤"纯向量命中"节点；有全文命中或无向量分的节点予以保留
-        return (
-            r.node_id in fulltext_ids
-            or r.node_id not in vector_score_map
-            or vector_score_map.get(r.node_id, -1) >= (min_score if min_score is not None else 0)
-        )
-
-    candidates_total = sum(1 for r in fused_pool if _passes(r))
-
+    candidates_total = len(fused_pool)
     fused_raw = result.get("fused", [])
-    if min_score is not None:
-        fused_raw = [r for r in fused_raw if _passes(r)]
 
     vector_ready_ids: set[uuid.UUID] = set()
     if fused_raw:

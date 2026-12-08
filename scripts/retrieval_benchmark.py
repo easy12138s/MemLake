@@ -549,11 +549,36 @@ async def run_mcp_queries(
     return rows
 
 
-def _fuse_pool(vector_results: list[Any], fulltext_results: list[Any], top_k: int) -> list[Any]:
+def _fuse_pool(vector_results: list[Any], fulltext_results: list[Any]) -> list[Any]:
     from mem_lake.search.fusion import _apply_vector_scores, rrf_fuse
 
-    pool = rrf_fuse([vector_results, fulltext_results], k=60, top_n=top_k * 2)
+    result_lists = [vector_results, fulltext_results]
+    pool = rrf_fuse(
+        result_lists, k=60, top_n=sum(len(results) for results in result_lists)
+    )
     return _apply_vector_scores(pool, vector_results)
+
+
+def _filter_ablation_pool(
+    query: BenchmarkQuery,
+    pool: list[Any],
+    vector_results: list[Any],
+    fulltext_results: list[Any],
+) -> list[Any]:
+    """复现 fusion：完整融合池形成后、Reranker/top_n 前应用阈值。"""
+    if query.min_score is None:
+        return pool
+    vector_scores = {
+        result.node_id: result.score for result in vector_results if result.score is not None
+    }
+    fulltext_ids = {result.node_id for result in fulltext_results}
+    return [
+        result
+        for result in pool
+        if result.node_id in fulltext_ids
+        or result.node_id not in vector_scores
+        or vector_scores[result.node_id] >= query.min_score
+    ]
 
 
 def assemble_ablation_rankings(
@@ -564,8 +589,9 @@ def assemble_ablation_rankings(
     reranked: Sequence[Any],
 ) -> dict[str, dict[str, Any]]:
     """复现阈值/最终 top_n，分别保留 fused_pool 与 candidates 口径。"""
-    top_k = engine_top_k(query.top_n)
-    pool = _fuse_pool(vector_results, fulltext_results, top_k)
+    pool = _filter_ablation_pool(
+        query, _fuse_pool(vector_results, fulltext_results), vector_results, fulltext_results
+    )
     vector_scores = {
         result.node_id: result.score for result in vector_results if result.score is not None
     }
@@ -586,8 +612,8 @@ def assemble_ablation_rankings(
         return selected
 
     vector_candidates = sum(1 for result in vector_results if passes(result, fulltext_exempt=False))
-    candidates = sum(1 for result in pool if passes(result))
-    basis = "fused_pool=引擎并集未截断；candidates=min_score过滤后/top_n截断前"
+    candidates = len(pool)
+    basis = "fused_pool/candidates=min_score过滤后、top_n截断前的已检索候选池"
     return {
         "vector": {
             "hits": final(vector_results[: query.top_n], fulltext_exempt=False),
@@ -602,13 +628,13 @@ def assemble_ablation_rankings(
             "candidate_basis": "fulltext候选池；全文命中豁免min_score",
         },
         "rrf": {
-            "hits": final(pool[: query.top_n]),
+            "hits": list(pool[: query.top_n]),
             "fused_pool": len(pool),
             "candidates": candidates,
             "candidate_basis": basis,
         },
         "rrf_rerank": {
-            "hits": final(reranked[: query.top_n]),
+            "hits": list(reranked[: query.top_n]),
             "fused_pool": len(pool),
             "candidates": candidates,
             "candidate_basis": basis + "；rerank仅重排top_n候选",
@@ -856,7 +882,12 @@ async def run_ablation_queries(
                 fulltext_results = []
                 degraded["fulltext"] = type(exc).__name__
 
-            pool = _fuse_pool(vector_results, fulltext_results, engine_top_k(query.top_n))
+            pool = _filter_ablation_pool(
+                query,
+                _fuse_pool(vector_results, fulltext_results),
+                vector_results,
+                fulltext_results,
+            )
             before_rerank = tracker.actual
 
             async def load_contents(node_ids: list[uuid.UUID]) -> dict[uuid.UUID, str]:

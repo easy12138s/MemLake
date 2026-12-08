@@ -131,6 +131,24 @@ def _truncate(text: str, max_length: int = SUMMARY_MAX_LENGTH) -> str:
     return text[:max_length] + "..."
 
 
+def _apply_min_score(
+    fused: list[SearchResult],
+    fulltext_results: list[SearchResult],
+    min_score: float | None,
+) -> list[SearchResult]:
+    """在最终截断前过滤纯向量低分候选；确定性全文命中始终豁免。"""
+    if min_score is None:
+        return fused
+    fulltext_ids = {result.node_id for result in fulltext_results}
+    return [
+        result
+        for result in fused
+        if result.node_id in fulltext_ids
+        or result.score_kind != "vector"
+        or (result.score is not None and result.score >= min_score)
+    ]
+
+
 def _apply_vector_scores(
     fused: list[SearchResult],
     vector_results: list[SearchResult],
@@ -267,6 +285,7 @@ async def hybrid_search(
     graph_depth: int = 3,
     fulltext_query: str | None = None,
     query_vector: list[float] | None = None,
+    min_score: float | None = None,
 ) -> dict[str, Any]:
     """并行三引擎混合检索。
 
@@ -386,13 +405,12 @@ async def hybrid_search(
             exc_info=tsquery_raw,
         )
 
-    # 向量与全文 RRF 融合。融合不按 candidate_n 截断而取全量（上界=2×top_k）——
-    # candidates_total 需为「过滤后未截断」的真实候选数，截断池会让计数随 top_n 变化。
-    # rerank 仅重排前 RERANK_TOP_K 名（30→10 的实测依据见 config.RERANK_TOP_K），
-    # 尾部原序拼接后收口 top_n。
+    # 向量与全文 RRF 融合。过滤前池取输入列表总长度（节点并集安全上界），
+    # 避免第三路召回加入后按固定倍数提前丢候选；最终仍由 _apply_rerank 收口 top_n。
     t_fuse = time.time()
+    result_lists = [vector_results, fulltext_results]
     fused_pool = rrf_fuse(
-        [vector_results, fulltext_results], k=60, top_n=top_k * 2
+        result_lists, k=60, top_n=sum(len(results) for results in result_lists)
     )
 
     # 融合结果 score 透出向量余弦分（0~1）：便于调用方判相关性，并修复
@@ -400,6 +418,8 @@ async def hybrid_search(
     # 永远不触发的问题。排序仍由 RRF 决定（fused_sorted 已按 RRF 排好），此处仅
     # 替换展示/阈值用的 score；无向量分（仅全文命中）的节点保留原 RRF 分。
     fused_pool = _apply_vector_scores(fused_pool, vector_results)
+    # 阈值过滤在完整候选池形成后、Reranker/top_n 前执行，后续合格候选可以补位。
+    fused_pool = _apply_min_score(fused_pool, fulltext_results, min_score)
     fused = fused_pool
     SEARCH_PHASE_DURATION.labels(phase="fuse").observe(time.time() - t_fuse)
 
