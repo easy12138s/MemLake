@@ -115,6 +115,8 @@ class SearchResult:
     data_age_hours: float | None = None  # 数据年龄（小时）
     # 分数口径：vector=向量余弦；fulltext/exact=对应确定性命中保留的 RRF 分（无余弦）
     score_kind: str | None = None
+    # 内部诊断：产生当前向量分数的 Facet；不进入 MCP 默认出参。
+    matched_facet: str | None = None
 
     # 注意：fused 结果的 score 为向量余弦分（0~1，来自 vector 引擎），便于判相关性；
     # 排序仍由 RRF 排名决定。RRF 原始分数仅用于融合排序，不直接透出。

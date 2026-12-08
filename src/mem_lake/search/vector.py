@@ -25,6 +25,7 @@ _run_query 因此采用「count 穷尽判据 → HNSW 行扫 → Python max-pool
 """
 
 import logging
+from collections.abc import Iterable
 from typing import Any
 from uuid import UUID
 
@@ -55,13 +56,13 @@ _EF_SEARCH_MAX = 1000
 def build_hits_statement(query_vector: list[float], row_limit: int) -> Select:
     """构造 HNSW 行扫语句：node_embedding 按内积距离升序取前 row_limit 行。
 
-    返回仅含 (node_id, dist) 的 Select——**不做聚合、不过滤、不 join**
+    返回 (node_id, dist, facet) 的 Select——**不做聚合、不过滤、不 join**
     （索引可用性的形态前提，见模块 docstring）；调用方行扫后再做 max-pooling
     与 FilterSpec 过滤。调用方须先按窗口设置 hnsw.ef_search（_ensure_ef_search）。
     """
     distance = NodeEmbedding.content_vector.max_inner_product(query_vector)
     return (
-        select(NodeEmbedding.node_id, distance.label("dist"))
+        select(NodeEmbedding.node_id, distance.label("dist"), NodeEmbedding.facet)
         .where(NodeEmbedding.content_vector.isnot(None))
         .order_by(distance)
         .limit(row_limit)
@@ -81,6 +82,21 @@ async def _ensure_ef_search(session: AsyncSession, ef_search: int) -> None:
     )
 
 
+def _select_best_facets(evidence: Iterable[tuple[UUID, str, float]]) -> dict[UUID, str]:
+    """按实际证据选最佳 Facet；同分按名称升序，保证可复现。"""
+    best_scores: dict[UUID, float] = {}
+    best_facets: dict[UUID, str] = {}
+    for node_id, facet, score in evidence:
+        if (
+            node_id not in best_scores
+            or score > best_scores[node_id]
+            or (score == best_scores[node_id] and facet < best_facets[node_id])
+        ):
+            best_scores[node_id] = score
+            best_facets[node_id] = facet
+    return best_facets
+
+
 class VectorSearcher:
     """向量语义检索器。
 
@@ -88,8 +104,11 @@ class VectorSearcher:
     search 方法基于 pgvector 内积（归一化向量下等价余弦）的 top-k 检索，返回按相似度降序的 SearchResult 列表。
     """
 
-    def __init__(self, embedding_client: EmbeddingClient) -> None:
+    def __init__(
+        self, embedding_client: EmbeddingClient, *, diagnostics_enabled: bool = False
+    ) -> None:
         self._embedding_client = embedding_client
+        self._diagnostics_enabled = diagnostics_enabled
 
     async def search(
         self,
@@ -178,14 +197,16 @@ class VectorSearcher:
 
         row_limit = min(top_k * _ROW_SCAN_FACTOR, _ROW_SCAN_CAP)
         for probe in (0, 1):
-            rows, best, nodes = await self._probe(
+            rows, best, nodes, matched_facets = await self._probe(
                 session, query_vector, row_limit, filters, top_k
             )
             if len(nodes) >= top_k:
                 VECTOR_PROBE_PATH.labels(path="window").inc()
                 # 余弦 ∈[-1,1]，负值截断为 0（兼容 0~1 语义）；降序取 top_k
                 return self._to_search_results(
-                    sorted(nodes, key=lambda n: best[n.id], reverse=True)[:top_k], best
+                    sorted(nodes, key=lambda n: best[n.id], reverse=True)[:top_k],
+                    best,
+                    matched_facets,
                 )
             # 不把 len(rows) < row_limit 当作“已到表尾”：HNSW 碎片化/删除后
             # 可能少返回行，静默收敛会漏召回。候选不足 top_k 时交给下一档
@@ -204,10 +225,11 @@ class VectorSearcher:
         row_limit: int,
         filters: FilterSpec | None,
         top_k: int,
-    ) -> tuple[list[Any], dict[UUID, float], list[KnowledgeNode]]:
+    ) -> tuple[list[Any], dict[UUID, float], list[KnowledgeNode], dict[UUID, str]]:
         """单档行扫探针：ef_search 前置 → HNSW 行扫 → max-pooling → 后置过滤。
 
-        返回 (原始行, node_id→max sim, 过滤后节点)。
+        返回 (原始行, node_id→max sim, 过滤后节点, 当前 window 的最佳 Facet)。
+        诊断关闭时 Facet 字典为空；即使开启也只使用本次 probe 行，不看窗口外数据。
         """
         # HNSW 索引扫前置：ef_search ≥ 窗口规模（见 _ensure_ef_search）
         await _ensure_ef_search(session, row_limit)
@@ -217,10 +239,13 @@ class VectorSearcher:
         )
         # max-pooling：同一节点多 facet 取最大相似度
         best: dict[UUID, float] = {}
-        for node_id, dist in rows:
+        facet_evidence: list[tuple[UUID, str, float]] = []
+        for node_id, dist, facet in rows:
             sim = -float(dist)
             if sim > best.get(node_id, float("-inf")):
                 best[node_id] = sim
+            if self._diagnostics_enabled:
+                facet_evidence.append((node_id, facet, sim))
 
         # 后置过滤：命中节点经 FilterSpec 过滤（compile_sqlalchemy 条件，
         # 口径与聚合前置时代完全一致）
@@ -241,7 +266,8 @@ class VectorSearcher:
             len(nodes),
             top_k,
         )
-        return list(rows), best, nodes
+        matched_facets = _select_best_facets(facet_evidence) if self._diagnostics_enabled else {}
+        return list(rows), best, nodes, matched_facets
 
     async def _exact_results(
         self,
@@ -292,10 +318,30 @@ class VectorSearcher:
             len(rows),
             top_k,
         )
-        return self._to_search_results(nodes, sims)
+        matched_facets: dict[UUID, str] = {}
+        if self._diagnostics_enabled and sims:
+            # 与 exact 聚合使用同一过滤域，只补查最终候选；window 不走此全局路径。
+            evidence_stmt = (
+                select(NodeEmbedding.node_id, NodeEmbedding.facet, sim.label("sim"))
+                .join(KnowledgeNode, KnowledgeNode.id == NodeEmbedding.node_id)
+                .where(
+                    NodeEmbedding.node_id.in_(sims.keys()),
+                    NodeEmbedding.content_vector.isnot(None),
+                )
+            )
+            if where_clauses:
+                evidence_stmt = evidence_stmt.where(*where_clauses)
+            evidence_rows = (await session.execute(evidence_stmt)).all()
+            matched_facets = _select_best_facets(
+                [(node_id, facet, float(score)) for node_id, facet, score in evidence_rows]
+            )
+        return self._to_search_results(nodes, sims, matched_facets)
 
     def _to_search_results(
-        self, nodes: list[KnowledgeNode], sim_by_id: dict[UUID, float]
+        self,
+        nodes: list[KnowledgeNode],
+        sim_by_id: dict[UUID, float],
+        matched_facets: dict[UUID, str] | None = None,
     ) -> list[SearchResult]:
         """节点 + 相似度 → SearchResult 列表（行扫路径与精确兜底共用）。
 
@@ -317,6 +363,7 @@ class VectorSearcher:
                     tags=node.tags or [],
                     # 数据信任字段
                     version=node.version,
+                    matched_facet=(matched_facets or {}).get(node.id),
                 )
             )
 

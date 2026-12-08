@@ -26,6 +26,7 @@ def test_hits_statement_is_pure_row_scan_shape():
     assert "ORDER BY" in sql, "缺 ORDER BY 距离表达式，索引不会被选用"
     assert "LIMIT" in sql, "缺 LIMIT，索引有序扫截断失效"
     assert "<#>" in sql, "缺内积距离算子（max_inner_product 未正确编译）"
+    assert "FACET" in sql, "行扫必须携带 facet 才能归因当前 window 分数"
 
 
 async def test_under_returned_window_falls_back_to_exact():
@@ -37,7 +38,7 @@ async def test_under_returned_window_falls_back_to_exact():
             return 1
 
     async def fake_probe(_session, _query_vector, _row_limit, _filters, _top_k):
-        return [(uuid.uuid4(), 0.1)], {}, []
+        return [(uuid.uuid4(), 0.1)], {}, [], {}
 
     async def fake_exact(_session, _query_vector, _top_k, _filters):
         return ["exact"]

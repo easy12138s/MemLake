@@ -249,6 +249,29 @@ def test_committed_fixture_is_valid_and_covers_all_target_node_types():
     } == {"Requirement", "CodeSnippet", "Pitfall", "Solution", "DesignIntent"}
 
 
+def test_facet_diagnosis_is_retained_in_benchmark_ranking(tmp_path):
+    from mem_lake.search.fusion import SearchResult
+    from scripts.retrieval_benchmark import _search_hit
+
+    query = load_dataset_from_dicts([_query_dict()], tmp_path).queries[0]
+    node_id = UUID("00000000-0000-4000-8000-000000000201")
+    result = SearchResult(
+        node_id=node_id,
+        title="Synthetic cache requirement",
+        content="synthetic",
+        node_type="Requirement",
+        score=0.8,
+        source="vector",
+        properties={},
+        tags=[],
+        matched_facet="responsibility",
+    )
+
+    evaluated = evaluate_query(query, [_search_hit(result)])
+
+    assert evaluated["ranking"][0]["matched_facet"] == "responsibility"
+
+
 def test_fingerprint_records_effective_parameters_and_reranker_non_execution(tmp_path):
     row = _query_dict()
     row["top_n"] = 100

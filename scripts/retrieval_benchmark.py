@@ -322,6 +322,7 @@ def evaluate_query(
             "node_type": str(hit.get("node_type", "")),
             "score": hit.get("score"),
             "source": hit.get("source"),
+            "matched_facet": hit.get("matched_facet"),
         }
         for hit in hits
     ]
@@ -725,6 +726,7 @@ def _search_hit(result: Any) -> dict[str, Any]:
         "node_type": result.node_type,
         "score": result.score,
         "source": result.source,
+        "matched_facet": result.matched_facet,
     }
 
 
@@ -862,7 +864,7 @@ async def run_ablation_queries(
         schema_head = ",".join(sorted(str(version) for version in versions))
         corpus_fingerprint = await _corpus_fingerprint(session_factory, queries)
 
-        vector_searcher = VectorSearcher(tracker)
+        vector_searcher = VectorSearcher(tracker, diagnostics_enabled=True)
         fulltext_searcher = FullTextSearcher()
         for query in queries:
             scope = dict(query.scope)

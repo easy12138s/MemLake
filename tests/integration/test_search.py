@@ -161,6 +161,66 @@ class TestVectorSearch:
         )
         assert pitfall.id in {r.node_id for r in results}
 
+    async def test_vector_diagnostics_report_actual_best_facet_and_default_off(
+        self, db_session, graph_store, knowledge_helpers
+    ):
+        """真实 pgvector 路径返回当前最佳 Facet；默认关闭时字段为空。"""
+        from unittest.mock import AsyncMock
+
+        from mem_lake.search.vector import VectorSearcher
+
+        client = AsyncMock()
+        client.embed = AsyncMock(
+            side_effect=lambda texts, **_kwargs: [
+                [1.0, 0.0] + [0.0] * 1022
+                if "职责高分" in text or "正文高分" in text
+                else [0.0, 1.0] + [0.0] * 1022
+                for text in texts
+            ]
+        )
+        pid = uuid.uuid4()
+        props = knowledge_helpers["CodeSnippet"]()
+        responsibility_node = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=client,
+            project_id=pid,
+            node_type="CodeSnippet",
+            title="属性诊断节点",
+            content="普通正文",
+            properties={**props, "responsibility": "职责高分"},
+            tags=[],
+            created_by="ak_test",
+        )
+        content_node = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=client,
+            project_id=pid,
+            node_type="CodeSnippet",
+            title="正文诊断节点",
+            content="正文高分",
+            properties=props,
+            tags=[],
+            created_by="ak_test",
+        )
+        filters = FilterSpec(project_id=pid)
+        query_vector = [1.0, 0.0] + [0.0] * 1022
+        try:
+            diagnosed = await VectorSearcher(
+                client, diagnostics_enabled=True
+            ).search_by_vector(db_session, query_vector, top_k=10, filters=filters)
+            facets = {result.node_id: result.matched_facet for result in diagnosed}
+            assert facets[responsibility_node.id] == "responsibility"
+            assert facets[content_node.id] == "content"
+
+            default = await VectorSearcher(client).search_by_vector(
+                db_session, query_vector, top_k=10, filters=filters
+            )
+            assert all(result.matched_facet is None for result in default)
+        finally:
+            await _cleanup_project_data(db_session, graph_store, pid)
+
     async def test_vector_search_respects_top_k(
         self, db_session, graph_store, vector_searcher, knowledge_helpers
     ):
