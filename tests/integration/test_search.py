@@ -412,6 +412,46 @@ class TestFullTextSearch:
         # requirement 与 code 都含"登录"和"鉴权"
         assert requirement.id in result_ids
 
+    async def test_fulltext_search_matches_code_properties_only(
+        self, db_session, graph_store, mock_embedding_client, fulltext_searcher, knowledge_helpers
+    ):
+        """标识符仅存在于 properties 时，也必须被全文引擎召回。"""
+        pid = uuid.uuid4()
+        node = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=pid,
+            node_type="CodeSnippet",
+            title="普通标题",
+            content="普通正文",
+            properties={
+                **knowledge_helpers["CodeSnippet"](),
+                "name": "ZzUniqueIdentifier",
+                "file_path": "modules/zz_file_marker.py",
+                "signature": "zz_signature_marker(...)",
+            },
+            tags=[],
+            created_by="ak_test",
+        )
+        from sqlalchemy import text
+
+        await db_session.execute(
+            text(
+                "UPDATE knowledge_node SET properties = properties || "
+                "'{\"unknown\":\"zz_unknown_marker\"}'::jsonb WHERE id = :node_id"
+            ),
+            {"node_id": node.id},
+        )
+        filters = FilterSpec(project_id=pid)
+
+        for term in ("ZzUniqueIdentifier", "zz_file_marker", "zz_signature_marker"):
+            results = await fulltext_searcher.search(db_session, term, 50, filters)
+            assert node.id in {result.node_id for result in results}, term
+
+        unknown = await fulltext_searcher.search(db_session, "zz_unknown_marker", 50, filters)
+        assert node.id not in {result.node_id for result in unknown}
+
     async def test_fulltext_search_respects_top_k(
         self, db_session, graph_store, real_embedding_client, fulltext_searcher, knowledge_helpers
     ):
@@ -1169,13 +1209,14 @@ class TestRecallRegressionBatch2:
         await db_session.commit()
 
         try:
-            # all（默认）：'登录' & '注册' → 仅 X 同时含两词
+            # all（默认）：X 正文同时含两词；Z 标题含“注册”且验收属性含“登录”。
+            # Y 只有“登录”没有“注册”，仍必须排除；属性召回扩大不是放宽 AND 语义。
             out_all = await search_tools._run_hybrid_search(
                 project_id=pid, query="登录 注册", node_types=("Requirement",),
                 top_n=10, tags=None, min_score=20.0,  # 滤掉纯向量命中（mock 未归一化内积=10.24，取 20 放大）
             )
             all_titles = {r.node_id for r in out_all.fused}
-            assert all_titles == {x.id}
+            assert all_titles == {x.id, z.id}
 
             # any：'登录' OR '注册' → X/Y/Z 全命中
             out_any = await search_tools._run_hybrid_search(

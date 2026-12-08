@@ -163,6 +163,65 @@ async def test_tsvector_updated_on_content_change(db_session):
     assert len(tsv_str) > 0
 
 
+async def test_tsvector_includes_requirement_and_pitfall_properties(db_session):
+    """需求模块和踩坑根因进入索引，属性 UPDATE 同步重建，未知键不进入。"""
+    from mem_lake.knowledge.models import KnowledgeNode
+
+    requirement = KnowledgeNode(
+        id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        system_id=uuid.uuid4(),
+        type="Requirement",
+        title="普通需求",
+        content="普通正文",
+        properties={"priority": "P1", "module": "zz_requirement_module"},
+        tags=[],
+        source={},
+        created_by="tester",
+    )
+    pitfall = KnowledgeNode(
+        id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        type="Pitfall",
+        title="普通问题",
+        content="普通正文",
+        properties={
+            "symptom": "zz_symptom_marker",
+            "root_cause": "zz_root_cause_marker",
+            "solution": "zz_solution_marker",
+        },
+        tags=[],
+        source={},
+        created_by="tester",
+    )
+    db_session.add_all([requirement, pitfall])
+    await db_session.flush()
+
+    async def matches(node_id, term):
+        return await db_session.scalar(
+            text(
+                "SELECT content_tsv @@ websearch_to_tsquery('chinese', :term) "
+                "FROM knowledge_node WHERE id = :node_id"
+            ),
+            {"node_id": node_id, "term": term},
+        )
+
+    assert await matches(requirement.id, "zz_requirement_module")
+    assert await matches(pitfall.id, "zz_symptom_marker")
+    assert await matches(pitfall.id, "zz_root_cause_marker")
+    assert await matches(pitfall.id, "zz_solution_marker")
+
+    requirement.properties = {
+        "priority": "P1",
+        "module": "zz_updated_module",
+        "unknown": "zz_unknown_property",
+    }
+    await db_session.flush()
+    assert await matches(requirement.id, "zz_updated_module")
+    assert not await matches(requirement.id, "zz_requirement_module")
+    assert not await matches(requirement.id, "zz_unknown_property")
+
+
 async def test_init_knowledge_schema_skips_ddl_when_trigger_exists(db_session):
     """守卫回归：触发器已存在时不执行 DROP/CREATE（ISSUE 2026-11-13 lifespan 挂起根因）。
 

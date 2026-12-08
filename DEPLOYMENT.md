@@ -184,7 +184,7 @@ git pull
 docker compose --env-file ../.env up -d --build
 ```
 
-Schema 说明：业务表 schema 变更由 Alembic 迁移管理（`alembic/versions/`），mem-lake 容器 CMD 先执行 `alembic upgrade head`（幂等）再启动应用；应用启动后校验 `alembic_version` 与迁移脚本目录一致，不一致拒绝启动并在日志中给出处置命令。`0008_audit_action_idx` 使用普通 `CREATE INDEX`，存量审计表较大时会短暂阻塞写入，升级请安排在维护窗口。新增列用 nullable 无默认值在线加列避免表重写。`create_tables()` 保留作为 v1.0.x 过渡期兜底，tsvector 触发器由 `init_knowledge_schema()` 存在性守卫处理（已存在跳过 DDL、缺失才重建）。
+Schema 说明：业务表 schema 变更由 Alembic 迁移管理（`alembic/versions/`），mem-lake 容器 CMD 先执行 `alembic upgrade head`（幂等）再启动应用；应用启动后校验 `alembic_version` 与迁移脚本目录一致，不一致拒绝启动并在日志中给出处置命令。`0008_audit_action_idx` 使用普通 `CREATE INDEX`，存量审计表较大时会短暂阻塞写入。`0009_expand_fts` 将类型关键 properties 纳入全文索引并回填全部存量 `content_tsv`，升级前须备份，回填期间停止知识写入。上述升级均请安排在维护窗口。新增列用 nullable 无默认值在线加列避免表重写。`create_tables()` 保留作为 v1.0.x 过渡期兜底，tsvector 触发器由 `init_knowledge_schema()` 存在性守卫处理（已存在跳过 DDL、缺失才重建）。
 
 存量 v1.0.0 部署原地升级（保留数据）：
 
@@ -192,7 +192,7 @@ Schema 说明：业务表 schema 变更由 Alembic 迁移管理（`alembic/versi
 git pull
 docker compose build mem-lake
 docker compose run --rm mem-lake alembic stamp 0001_initial   # 登记基线（不改动 schema）
-docker compose up -d                                           # 启动：容器 CMD 先 upgrade head（含 0002 向量索引 opclass 修复、0003 content_vector 列删除、0004 access_key name/owner、0005 approval_batch submission_id、0006 external_id 表达式索引、0007 索引名对齐），应用再校验版本一致
+docker compose up -d                                           # 启动：容器 CMD 先 upgrade head（含后续索引、审计及 0009 全文属性回填迁移），应用再校验版本一致
 ```
 
 **升级行为变更（v1.1，请先阅读）**：

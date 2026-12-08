@@ -82,8 +82,8 @@ async def init_knowledge_schema(session: AsyncSession) -> None:
 
     创建内容：
     - tsvector 触发器 trg_knowledge_node_tsv：
-      BEFORE INSERT OR UPDATE 时用内置 tsvector_update_trigger 维护 content_tsv
-      基于 'chinese' 配置（zhparser 分词）从 title + content 拼接生成
+      BEFORE INSERT OR UPDATE 时用 memlake_knowledge_tsv_trigger 维护 content_tsv
+      基于 'chinese' 配置（zhparser 分词）从 title/content 和类型关键 properties 生成
 
     幂等：存在性守卫——触发器已存在则跳过 DDL（定义变更须走 Alembic 迁移），
     仅缺失时 DROP TRIGGER IF EXISTS + CREATE TRIGGER。
@@ -100,16 +100,63 @@ async def init_knowledge_schema(session: AsyncSession) -> None:
     if exists.first() is not None:
         return
 
-    # tsvector 触发器（PG 内置函数，自动维护 content_tsv）。
-    # 内置 tsvector_update_trigger 支持多列：tsvector_update_trigger(tsv, 'cfg', col1, col2)
-    # 会按权重 D 自动累加，符合需求。
+    # 类型感知全文索引：仅选择关键 properties，title/content 与新属性均为默认权重。
+    # 与 0009_expand_fts 迁移保持一致；既有触发器变更只能走 Alembic。
+    await session.execute(
+        text(
+            """
+            CREATE OR REPLACE FUNCTION memlake_knowledge_tsv_trigger() RETURNS trigger AS $$
+            DECLARE
+                props_text text := '';
+            BEGIN
+                CASE NEW.type
+                    WHEN 'CodeSnippet' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'name', NEW.properties->>'signature',
+                            NEW.properties->>'file_path', NEW.properties->>'responsibility',
+                            NEW.properties->>'language', NEW.properties->>'snippet');
+                    WHEN 'Requirement' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'module', NEW.properties->>'acceptance_criteria',
+                            NEW.properties->>'external_id');
+                    WHEN 'Pitfall' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'symptom', NEW.properties->>'root_cause',
+                            NEW.properties->>'solution', NEW.properties->>'severity');
+                    WHEN 'Solution' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'approach', NEW.properties->>'version',
+                            NEW.properties->>'alternatives');
+                    WHEN 'DesignIntent' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'rationale', NEW.properties->>'trade_offs',
+                            NEW.properties->>'references');
+                    WHEN 'Decision' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'decision_id', NEW.properties->>'decision');
+                    WHEN 'ProjectProfile' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'name', NEW.properties->>'description',
+                            NEW.properties->>'tech_stack', NEW.properties->>'architecture',
+                            NEW.properties->>'work_dir', NEW.properties->>'repo');
+                    ELSE
+                        props_text := '';
+                END CASE;
+                NEW.content_tsv := to_tsvector('public.chinese', coalesce(NEW.title, ''))
+                    || to_tsvector('public.chinese', coalesce(NEW.content, ''))
+                    || to_tsvector('public.chinese', props_text);
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql
+            """
+        )
+    )
     await session.execute(text("DROP TRIGGER IF EXISTS trg_knowledge_node_tsv ON knowledge_node"))
     await session.execute(
         text(
             "CREATE TRIGGER trg_knowledge_node_tsv "
             "BEFORE INSERT OR UPDATE ON knowledge_node "
-            "FOR EACH ROW EXECUTE FUNCTION "
-            "tsvector_update_trigger(content_tsv, 'public.chinese', title, content)"
+            "FOR EACH ROW EXECUTE FUNCTION memlake_knowledge_tsv_trigger()"
         )
     )
 
