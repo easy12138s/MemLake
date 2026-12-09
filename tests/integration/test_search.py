@@ -1055,7 +1055,18 @@ class TestHybridSearch:
         )
         await db_session.commit()
 
-        before = {p: _count(p) for p in ("embed", "vector", "fulltext", "fuse")}
+        before = {
+            p: _count(p)
+            for p in (
+                "embed",
+                "vector",
+                "fulltext",
+                "fuse",
+                "recall",
+                "hybrid_total",
+                "fulltext_explain",
+            )
+        }
         try:
             result = await hybrid_search(
                 query="登录鉴权",

@@ -81,7 +81,7 @@ class EmbeddingClient:
         if not texts:
             return []
         EMBEDDING_CALLS.labels(op="embed").inc()
-        t = time.time()
+        t = time.perf_counter()
         try:
             results: list[list[float]] = []
             for i in range(0, len(texts), MAX_TEXTS_PER_REQUEST):
@@ -89,7 +89,7 @@ class EmbeddingClient:
                 results.extend(await self._embed_chunk(chunk, prompt, prompt_name))
             return results
         finally:
-            EMBEDDING_DURATION.labels(op="embed").observe(time.time() - t)
+            EMBEDDING_DURATION.labels(op="embed").observe(time.perf_counter() - t)
 
     @staticmethod
     def _json_object(resp: httpx.Response) -> dict[str, Any]:
@@ -233,7 +233,7 @@ class EmbeddingClient:
             return []
         body = {"query": query, "texts": texts}
         EMBEDDING_CALLS.labels(op="rerank").inc()
-        t = time.time()
+        t = time.perf_counter()
         try:
             resp = await self._client.post("/rerank", json=body)
         except httpx.HTTPError as exc:
@@ -258,7 +258,7 @@ class EmbeddingClient:
         restored = [0.0] * len(texts)
         for rank, idx in enumerate(order):
             restored[idx] = scores[rank]
-        EMBEDDING_DURATION.labels(op="rerank").observe(time.time() - t)
+        EMBEDDING_DURATION.labels(op="rerank").observe(time.perf_counter() - t)
         return restored
 
     async def close(self) -> None:

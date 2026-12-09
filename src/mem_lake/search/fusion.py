@@ -28,6 +28,11 @@ from mem_lake.observability.metrics import (
     SEARCH_ENGINE_DURATION,
     SEARCH_PHASE_DURATION,
 )
+from mem_lake.observability.search_timing import (
+    SearchTiming,
+    current_search_timing,
+    search_timing_scope,
+)
 from mem_lake.search.filters import FilterSpec
 from mem_lake.search.rerank_text import build_rerank_text
 
@@ -49,10 +54,18 @@ async def _load_full_contents(
     return {node.id: node.content for node in nodes}
 
 
-def _observe_engine(engine: str, seconds: float) -> None:
-    """引擎耗时同时记入 engine 直方图（监控页消费）与 A5 phase 直方图（拆解用）。"""
+def _observe_engine(engine: str, seconds: float, timing: SearchTiming) -> None:
+    """保留 engine 直方图，并由 SearchTiming 统一记录 phase，避免重复上报。"""
     SEARCH_ENGINE_DURATION.labels(engine=engine).observe(seconds)
-    SEARCH_PHASE_DURATION.labels(phase=engine).observe(seconds)
+    timing.observe(engine, seconds)
+
+
+def _observe_phase(timing: SearchTiming | None, phase: str, seconds: float) -> None:
+    """hybrid 内写入单次结果；直接调用时仍保留既有 Prometheus 指标。"""
+    if timing is not None:
+        timing.observe(phase, seconds)
+    else:
+        SEARCH_PHASE_DURATION.labels(phase=phase).observe(seconds)
 
 
 def _unwrap_engine_result(
@@ -195,45 +208,66 @@ async def _apply_rerank(
       top_n），不阻断检索。
     - score 字段保持不变（保留向量余弦分），仅改变返回顺序。
     """
-    settings = get_settings()
-    if not settings.ENABLE_RERANK or not settings.RERANK_MODEL_PATH or not fused:
-        return fused[:top_n]
-
-    rerank_candidate = fused[: settings.RERANK_TOP_K]
+    timing = current_search_timing()
+    if timing is not None:
+        timing.skip("rerank")
+    t_stage = time.perf_counter()
     try:
-        if not await embedding_client.has_rerank():
+        settings = get_settings()
+        if not settings.ENABLE_RERANK or not settings.RERANK_MODEL_PATH:
+            if timing is not None:
+                timing.rerank_status = "disabled"
             return fused[:top_n]
-        full_contents = (
-            await content_loader([r.node_id for r in rerank_candidate])
-            if content_loader is not None
-            else {}
-        )
-        texts = [
-            build_rerank_text(
-                node_type=r.node_type,
-                title=r.title,
-                content=full_contents.get(r.node_id, r.content),
-                properties=r.properties,
-                tags=r.tags,
-            )
-            for r in rerank_candidate
-        ]
-        t_rerank = time.time()
-        scores = await embedding_client.rerank(query, texts)
-        SEARCH_PHASE_DURATION.labels(phase="rerank").observe(time.time() - t_rerank)
-    except Exception as exc:  # noqa: BLE001 - 可选精排失败必须回退，不阻断检索
-        RERANK_FALLBACK.inc()
-        logger.warning(
-            "rerank 精排不可用，回退 RRF 原序: %s: %s",
-            type(exc).__name__,
-            exc,
-            exc_info=True,
-        )
-        return fused[:top_n]
+        if not fused:
+            if timing is not None:
+                timing.rerank_status = "no_candidates"
+            return fused[:top_n]
 
-    order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
-    reranked = [rerank_candidate[i] for i in order]
-    return (reranked + fused[settings.RERANK_TOP_K :])[:top_n]
+        rerank_candidate = fused[: settings.RERANK_TOP_K]
+        try:
+            if not await embedding_client.has_rerank():
+                if timing is not None:
+                    timing.rerank_status = "not_ready"
+                return fused[:top_n]
+            full_contents = (
+                await content_loader([r.node_id for r in rerank_candidate])
+                if content_loader is not None
+                else {}
+            )
+            texts = [
+                build_rerank_text(
+                    node_type=r.node_type,
+                    title=r.title,
+                    content=full_contents.get(r.node_id, r.content),
+                    properties=r.properties,
+                    tags=r.tags,
+                )
+                for r in rerank_candidate
+            ]
+            t_rerank = time.perf_counter()
+            try:
+                scores = await embedding_client.rerank(query, texts)
+            finally:
+                _observe_phase(timing, "rerank", time.perf_counter() - t_rerank)
+            if timing is not None:
+                timing.rerank_status = "executed"
+        except Exception as exc:  # noqa: BLE001 - 可选精排失败必须回退，不阻断检索
+            if timing is not None:
+                timing.rerank_status = "fallback"
+            RERANK_FALLBACK.inc()
+            logger.warning(
+                "rerank 精排不可用，回退 RRF 原序: %s: %s",
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
+            return fused[:top_n]
+
+        order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+        reranked = [rerank_candidate[i] for i in order]
+        return (reranked + fused[settings.RERANK_TOP_K :])[:top_n]
+    finally:
+        _observe_phase(timing, "rerank_stage", time.perf_counter() - t_stage)
 
 
 def rrf_fuse(
@@ -328,6 +362,10 @@ async def hybrid_search(
         fulltext_tsquery 为 websearch_to_tsquery 的文本形态（分词自诊，供调用方
         解析 query_terms 回显）。
     """
+    t_hybrid = time.perf_counter()
+    timing = SearchTiming()
+    timing.skip("rerank")
+
     # 延迟导入避免循环依赖：fusion 被 __init__ 导出，vector/fulltext/graph 也被导出
     from mem_lake.search.fulltext import FullTextSearcher
     from mem_lake.search.graph import GraphSearcher
@@ -341,15 +379,17 @@ async def hybrid_search(
     # 查询向量作为并发任务：embed 独立计时，同时与三引擎并行（避免串行增加 e2e）；
     # 同一 Task 被向量引擎与 gather 等待（不重复执行），embed 进 gather 以传播异常。
     async def _embed_task() -> list[float]:
-        t_embed = time.time()
+        t_embed = time.perf_counter()
         try:
             return await embedding_client.embed_one(query, prompt_name="query")
         finally:
-            SEARCH_PHASE_DURATION.labels(phase="embed").observe(time.time() - t_embed)
+            timing.observe("embed", time.perf_counter() - t_embed)
 
     if query_vector is None:
         query_vector_task = asyncio.ensure_future(_embed_task())
     else:
+        timing.skip("embed")
+
         async def _resolved_vector() -> list[float]:
             return query_vector
 
@@ -357,61 +397,75 @@ async def hybrid_search(
 
     async def _vector_task() -> list[SearchResult]:
         query_vector = await query_vector_task
-        t = time.time()
-        async with AsyncSessionLocal() as s:
-            result = await vector_searcher.search_by_vector(
-                s, query_vector, top_k=top_k, filters=filters
-            )
-        _observe_engine("vector", time.time() - t)
-        return result
+        t = time.perf_counter()
+        try:
+            async with AsyncSessionLocal() as s:
+                return await vector_searcher.search_by_vector(
+                    s, query_vector, top_k=top_k, filters=filters
+                )
+        finally:
+            _observe_engine("vector", time.perf_counter() - t, timing)
 
     async def _exact_task() -> list[SearchResult]:
         if not exact_terms:
+            timing.skip("exact")
             return []
         from mem_lake.search.exact import ExactIdentifierSearcher
 
-        t = time.time()
-        async with AsyncSessionLocal() as s:
-            result = await ExactIdentifierSearcher().search(
-                s, exact_terms, top_k=top_k, filters=filters
-            )
-        _observe_engine("exact", time.time() - t)
-        return result
+        t = time.perf_counter()
+        try:
+            async with AsyncSessionLocal() as s:
+                return await ExactIdentifierSearcher().search(
+                    s, exact_terms, top_k=top_k, filters=filters
+                )
+        finally:
+            _observe_engine("exact", time.perf_counter() - t, timing)
 
     async def _fulltext_task() -> list[SearchResult]:
-        t = time.time()
-        async with AsyncSessionLocal() as s:
-            result = await fulltext_searcher.search(s, ft_query, top_k, filters)
-        _observe_engine("fulltext", time.time() - t)
-        return result
+        t = time.perf_counter()
+        try:
+            async with AsyncSessionLocal() as s:
+                return await fulltext_searcher.search(s, ft_query, top_k, filters)
+        finally:
+            _observe_engine("fulltext", time.perf_counter() - t, timing)
 
     async def _fulltext_tsquery_task() -> str:
-        async with AsyncSessionLocal() as s:
-            return await fulltext_searcher.explain(s, ft_query)
+        t = time.perf_counter()
+        try:
+            async with AsyncSessionLocal() as s:
+                return await fulltext_searcher.explain(s, ft_query)
+        finally:
+            timing.observe("fulltext_explain", time.perf_counter() - t)
 
     async def _graph_task() -> list[SearchResult]:
         if graph_node_id is None:
+            timing.skip("graph")
             return []
-        t = time.time()
-        async with AsyncSessionLocal() as s:
-            result = await graph_searcher.traverse(
-                s, graph_node_id, depth=graph_depth, filters=filters
-            )
-        _observe_engine("graph", time.time() - t)
-        return result
+        t = time.perf_counter()
+        try:
+            async with AsyncSessionLocal() as s:
+                return await graph_searcher.traverse(
+                    s, graph_node_id, depth=graph_depth, filters=filters
+                )
+        finally:
+            _observe_engine("graph", time.perf_counter() - t, timing)
 
     # 并行执行 embed 与三引擎检索，总延迟 ≈ max(embed, 三引擎延迟)。
     # 任一引擎失败时降级为“其余引擎结果 + degraded 标记”，避免 embedding/
     # 图服务故障拖垮整个读路径。
-    raw_results = await asyncio.gather(
-        _vector_task(),
-        query_vector_task,
-        _exact_task(),
-        _fulltext_task(),
-        _graph_task(),
-        _fulltext_tsquery_task(),
-        return_exceptions=True,
-    )
+    t_recall = time.perf_counter()
+    try:
+        raw_results = await asyncio.gather(
+            _vector_task(),
+            query_vector_task,
+            _exact_task(),
+            _fulltext_task(),
+            _graph_task(),
+            _fulltext_tsquery_task(),
+            return_exceptions=True,
+        )
+    finally:
+        timing.observe("recall", time.perf_counter() - t_recall)
     vector_raw, embed_raw, exact_raw, fulltext_raw, graph_raw, tsquery_raw = raw_results
     degraded: dict[str, str] = {}
 
@@ -431,29 +485,40 @@ async def hybrid_search(
 
     # 向量与全文 RRF 融合。过滤前池取输入列表总长度（节点并集安全上界），
     # 避免第三路召回加入后按固定倍数提前丢候选；最终仍由 _apply_rerank 收口 top_n。
-    t_fuse = time.time()
-    result_lists = [vector_results, fulltext_results, exact_results]
-    fused_pool = rrf_fuse(
-        result_lists, k=60, top_n=sum(len(results) for results in result_lists)
-    )
+    t_fuse = time.perf_counter()
+    try:
+        result_lists = [vector_results, fulltext_results, exact_results]
+        fused_pool = rrf_fuse(
+            result_lists, k=60, top_n=sum(len(results) for results in result_lists)
+        )
 
-    # 融合结果 score 透出向量余弦分（0~1）：便于调用方判相关性，并修复
-    # check_requirement_conflicts 用 r.score >= threshold(0.85) 过滤时 RRF 小数
-    # 永远不触发的问题。排序仍由 RRF 决定（fused_sorted 已按 RRF 排好），此处仅
-    # 替换展示/阈值用的 score；无向量分（仅全文命中）的节点保留原 RRF 分。
-    fused_pool = _apply_vector_scores(fused_pool, vector_results, exact_results)
-    # 阈值过滤在完整候选池形成后、Reranker/top_n 前执行，后续合格候选可以补位。
-    fused_pool = _apply_min_score(fused_pool, fulltext_results, min_score, exact_results)
-    fused = fused_pool
-    SEARCH_PHASE_DURATION.labels(phase="fuse").observe(time.time() - t_fuse)
+        # 融合结果 score 透出向量余弦分（0~1）：便于调用方判相关性，并修复
+        # check_requirement_conflicts 用 r.score >= threshold(0.85) 过滤时 RRF 小数
+        # 永远不触发的问题。排序仍由 RRF 决定（fused_sorted 已按 RRF 排好），此处仅
+        # 替换展示/阈值用的 score；无向量分（仅全文命中）的节点保留原 RRF 分。
+        fused_pool = _apply_vector_scores(fused_pool, vector_results, exact_results)
+        # 阈值过滤在完整候选池形成后、Reranker/top_n 前执行，后续合格候选可以补位。
+        fused_pool = _apply_min_score(fused_pool, fulltext_results, min_score, exact_results)
+        fused = fused_pool
+    finally:
+        timing.observe("fuse", time.perf_counter() - t_fuse)
 
     # 精排（可降级）：服务启用 rerank 时，对融合候选做 cross-encoder 重排。
     # 排序改由精排分数决定，score 字段仍保留向量余弦分（与 "RRF 排序 + 向量 score" 的
     # 既有设计一致，不破坏冲突检测/阈值过滤语义）。服务不可用/未加载时静默回退 RRF 原序。
-    fused = await _apply_rerank(
-        fused, embedding_client, top_n, query, content_loader=_load_full_contents
-    )
+    t_rerank_stage = time.perf_counter()
+    try:
+        with search_timing_scope(timing):
+            fused = await _apply_rerank(
+                fused, embedding_client, top_n, query, content_loader=_load_full_contents
+            )
+    finally:
+        # 保留替代实现的兼容：真实 _apply_rerank 自行上报；未上报的 fake/替代实现
+        # 也不能让 hybrid 丢失完整精排阶段墙钟。
+        if "rerank_stage" not in timing.phases_ms:
+            timing.observe("rerank_stage", time.perf_counter() - t_rerank_stage)
 
+    timing.observe("hybrid_total", time.perf_counter() - t_hybrid)
     return {
         "fused": fused,
         # 融合全量池（未按 top_n 截断）：供调用方统计真实候选数
@@ -465,4 +530,7 @@ async def hybrid_search(
         "fulltext_tsquery": fulltext_tsquery,
         # 空 dict 表示全部引擎正常；非空时调用方应标记 degraded 并谨慎解释结果。
         "degraded": degraded,
+        # 内部遥测：由请求审计收集，不进入 MCP 输出模型。
+        "timing_ms": dict(timing.phases_ms),
+        "rerank_status": timing.rerank_status,
     }
