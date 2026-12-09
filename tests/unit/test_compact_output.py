@@ -166,3 +166,29 @@ async def test_fastmcp_structured_and_text_results_are_both_compact():
     assert set(result.structured_content) == {"node_id", "title"}
     text = "".join(getattr(block, "text", "") for block in result.content)
     assert set(json.loads(text)) == {"node_id", "title"}
+
+
+@pytest.mark.asyncio
+async def test_search_mcp_contract_has_no_timing_fields():
+    """内部观测不得改变检索工具的 structured/text 出参契约。"""
+    mcp = FastMCP(name="search-timing-contract-test")
+
+    @mcp.tool
+    def search_contract() -> HybridSearchOutput:
+        return HybridSearchOutput(
+            query="synthetic query",
+            fused=[],
+            candidates_total=0,
+            truncated=False,
+            degraded=False,
+        )
+
+    async with Client(mcp) as client:
+        result = await client.call_tool("search_contract", {})
+
+    assert result.structured_content is not None
+    text = "".join(getattr(block, "text", "") for block in result.content)
+    for payload in (result.structured_content, json.loads(text)):
+        assert "duration_ms" not in payload
+        assert "timing_ms" not in payload
+        assert "search_timing_ms" not in payload

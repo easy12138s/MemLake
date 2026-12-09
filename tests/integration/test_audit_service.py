@@ -136,3 +136,45 @@ async def test_query_project_id_excludes_null(db_session):
     result = await query_audit_logs(db_session, project_id=project_a)
     assert len(result) == 1
     assert result[0].project_id == project_a
+
+
+async def test_search_telemetry_jsonb_round_trip(db_session):
+    """检索计时、null、候选整数和降级布尔值均按原 JSON 类型读回。"""
+    from mem_lake.observability.search_timing import (
+        record_search_audit,
+        search_audit_scope,
+    )
+
+    actor = f"search-timing-{uuid.uuid4()}"
+    result = {
+        "timing_ms": {
+            "hybrid_total": 40.0,
+            "recall": 30.0,
+            "vector": 12.5,
+            "exact": None,
+        },
+        "rerank_status": "not_ready",
+    }
+    with search_audit_scope("search_code_snippets") as telemetry:
+        assert telemetry is not None
+        record_search_audit(result, candidates_total=3, returned=2, degraded=False)
+        detail = telemetry.finish(55.0)
+
+    await write_audit_log(
+        db_session,
+        actor=actor,
+        action="tool_call",
+        target_type="tool",
+        detail=detail,
+    )
+
+    rows = await query_audit_logs(db_session, actor=actor, action="tool_call")
+    assert len(rows) == 1
+    stored = rows[0].detail
+    assert stored["search_timing_ms"]["vector"] == 12.5
+    assert stored["search_timing_ms"]["exact"] is None
+    assert stored["search_timing_ms"]["orchestration"] == 15.0
+    assert stored["candidates_total"] == 3
+    assert stored["returned"] == 2
+    assert stored["degraded"] is False
+    assert stored["rerank_status"] == "not_ready"

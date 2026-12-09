@@ -57,6 +57,7 @@ from mem_lake.knowledge.repository import (
     list_nodes_by_project,
 )
 from mem_lake.knowledge.schema import NODE_TYPES, SchemaValidationError
+from mem_lake.observability.search_timing import record_search_audit
 from mem_lake.search.filters import FilterSpec
 from mem_lake.search.fusion import SearchResult, hybrid_search
 from mem_lake.search.query_plan import build_query_plan
@@ -720,6 +721,13 @@ async def _check_requirement_conflicts_core(
             or r.score >= threshold
         )
     ]
+    fused_pool = result.get("fused_pool") or result.get("fused", [])
+    record_search_audit(
+        result,
+        candidates_total=len(fused_pool),
+        returned=len(raw_conflicts),
+        degraded=degraded,
+    )
     ready_ids: set[uuid.UUID] = set()
     if raw_conflicts:
         async with readonly_session() as session:
@@ -849,6 +857,14 @@ async def _run_hybrid_search(
     fused_pool = result.get("fused_pool") or result.get("fused", [])
     candidates_total = len(fused_pool)
     fused_raw = result.get("fused", [])
+    degraded_map = result.get("degraded") or {}
+    # 先固定已发生的检索遥测，再执行 vector_ready 后处理；后处理失败也有据可查。
+    record_search_audit(
+        result,
+        candidates_total=candidates_total,
+        returned=len(fused_raw),
+        degraded=bool(degraded_map),
+    )
 
     vector_ready_ids: set[uuid.UUID] = set()
     if fused_raw:
@@ -857,7 +873,6 @@ async def _run_hybrid_search(
                 session, [r.node_id for r in fused_raw]
             )
 
-    degraded_map = result.get("degraded") or {}
     degraded_reason = (
         "; ".join(f"{k}: {v}" for k, v in degraded_map.items())
         if isinstance(degraded_map, dict)

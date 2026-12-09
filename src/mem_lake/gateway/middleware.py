@@ -49,6 +49,7 @@ from mem_lake.observability.metrics import (
     MCP_TOOL_DURATION,
     SECURITY_EVENTS,
 )
+from mem_lake.observability.search_timing import search_audit_scope
 
 logger = logging.getLogger("mem_lake.gateway.middleware")
 
@@ -484,31 +485,37 @@ class AuditLogMiddleware(Middleware):
             else "anonymous"
         )
 
-        t0 = time.time()
+        t0 = time.perf_counter()
         result_status = "success"
         error_message = None
 
         # 绑定请求上下文（结构化日志贯通字段），finally 清理
         project_id = arguments.get("project_id")
+        request_id = uuid4().hex[:12]
         bind_request_context(
-            request_id=uuid4().hex[:12],
+            request_id=request_id,
             operation_id=operation_id,
             actor=actor,
             project_id=str(project_id) if project_id else None,
         )
 
+        search_telemetry = None
         try:
-            result = await call_next(context)
+            with search_audit_scope(tool_name) as search_telemetry:
+                result = await call_next(context)
             return result
         except Exception as e:
             result_status = "error"
             error_message = str(e)
             raise
         finally:
-            duration_ms = (time.time() - t0) * 1000
+            duration_ms = (time.perf_counter() - t0) * 1000
+            search_detail = (
+                search_telemetry.finish(duration_ms) if search_telemetry is not None else {}
+            )
             # Prometheus 上报（复用 t0 计时，不新增测量）
             MCP_TOOL_CALLS.labels(tool=tool_name, status=result_status).inc()
-            MCP_TOOL_DURATION.labels(tool=tool_name).observe(time.time() - t0)
+            MCP_TOOL_DURATION.labels(tool=tool_name).observe(duration_ms / 1000)
 
             logger.info(
                 "TOOL_CALL actor=%s tool=%s status=%s duration=%.0fms op_id=%s",
@@ -535,6 +542,7 @@ class AuditLogMiddleware(Middleware):
                                 target_type="tool",
                                 detail={
                                     "tool_name": tool_name,
+                                    "request_id": request_id,
                                     "operation_id": operation_id,
                                     "action": arguments.get("action"),
                                     "system_id": (
@@ -548,6 +556,7 @@ class AuditLogMiddleware(Middleware):
                                     "result_status": result_status,
                                     "error_message": error_message,
                                     "duration_ms": round(duration_ms, 2),
+                                    **search_detail,
                                 },
                             )
                             await session.commit()
