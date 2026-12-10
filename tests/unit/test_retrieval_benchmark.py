@@ -1,7 +1,10 @@
 """WP1 retrieval benchmark 的纯指标、校验、聚合与指纹测试。"""
 
+import asyncio
+import copy
 import json
 import math
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -16,6 +19,7 @@ from scripts.retrieval_benchmark import (
     assemble_ablation_rankings,
     build_fingerprint,
     build_mcp_arguments,
+    compare_performance_reports,
     engine_top_k,
     evaluate_query,
     evaluate_ranking,
@@ -755,3 +759,331 @@ async def test_report_contains_performance_protocol_and_aggregates(tmp_path, mon
     assert report["user_path"]["performance"]["overall"]["p50_ms"] == 12.5
     assert len(report["user_path"]["queries"]) == 1
     assert report["user_path"]["metrics"]["overall"]["count"] == 1
+
+
+def _compare_report(rows, *, commit="old-commit", quality=0.4):
+    return {
+        "fingerprint": {
+            "commit": commit,
+            "schema_head": "0010_code_id_idx",
+            "dataset_sha256": "d" * 64,
+            "snapshot_id": "synthetic-snapshot",
+            "corpus_fingerprint": "c" * 64,
+            "configurations": [
+                {"top_n": 10, "engine_top_k": 50, "match_mode": "all", "min_score": 0.5}
+            ],
+            "embedding": {"model": "synthetic-embedding", "dimension": 1024},
+            "reranker": {"enabled": True, "model": "synthetic-reranker", "top_k": 10},
+        },
+        "performance_protocol": {"repeat": 2, "warmup": 1, "concurrency": 1},
+        "user_path": {
+            "metrics": {
+                "overall": {"count": 1, **{name: quality for name in METRIC_NAMES}}
+            },
+            "performance": aggregate_performance(rows),
+            "queries": rows,
+        },
+    }
+
+
+def test_performance_baseline_compatibility_checks_fields_but_allows_commit_change():
+    """任何性能条件漂移都拒绝比较，只有代码 commit 允许不同。"""
+    baseline = _compare_report([_latency_row(latency_ms=100)])
+    mutations = [
+        ("schema_head", "other"),
+        ("dataset_sha256", "x" * 64),
+        ("snapshot_id", "other"),
+        ("corpus_fingerprint", "x" * 64),
+        ("configurations", []),
+    ]
+    for field, value in mutations:
+        current = copy.deepcopy(baseline)
+        current["fingerprint"][field] = value
+        with pytest.raises(ValueError, match=field):
+            compare_performance_reports(baseline, current)
+
+    for parent, field in (("embedding", "model"), ("embedding", "dimension"), ("reranker", "model")):
+        current = copy.deepcopy(baseline)
+        current["fingerprint"][parent][field] = "other"
+        with pytest.raises(ValueError, match=field):
+            compare_performance_reports(baseline, current)
+
+    current = copy.deepcopy(baseline)
+    current["performance_protocol"]["repeat"] = 3
+    with pytest.raises(ValueError, match="performance_protocol"):
+        compare_performance_reports(baseline, current)
+
+    current = copy.deepcopy(baseline)
+    current["fingerprint"]["commit"] = "new-commit"
+    assert compare_performance_reports(baseline, current)["status"] == "report"
+
+
+def test_performance_baseline_pairs_query_medians_and_reports_deltas():
+    """逐题先取中位数再配对，同时输出总体、质量和排除样本差值。"""
+    baseline_rows = [
+        _latency_row("q1", latency_ms=100),
+        _latency_row("q1", latency_ms=120),
+        _latency_row("degraded", latency_ms=1, degraded=True),
+    ]
+    current_rows = [
+        _latency_row("q1", latency_ms=150),
+        _latency_row("q1", latency_ms=170),
+        _latency_row("degraded", latency_ms=1, degraded=True),
+    ]
+    baseline = _compare_report(baseline_rows)
+    current = _compare_report(current_rows, commit="new", quality=0.6)
+
+    result = compare_performance_reports(baseline, current)
+
+    assert result["overall"]["delta"] == {
+        "mean_ms": 50.0,
+        "p50_ms": 50.0,
+        "p95_ms": 50.0,
+        "p99_ms": 50.0,
+        "max_ms": 50.0,
+    }
+    assert result["overall"]["ratio"]["p95_ms"] == pytest.approx(50 / 119)
+    assert len(result["per_query"]) == 1
+    paired = result["per_query"][0]
+    assert paired["query_id"] == "q1"
+    assert paired["baseline_ms"] == 110.0
+    assert paired["current_ms"] == 160.0
+    assert paired["delta_ms"] == 50.0
+    assert paired["delta_ratio"] == round(50 / 110, 6) == 0.454545
+    assert result["quality_deltas"]["recall@5"] == pytest.approx(0.2)
+    assert result["excluded"]["baseline"]["degraded"] == 1
+    assert result["excluded"]["current"]["degraded"] == 1
+
+
+def test_performance_baseline_rejects_query_set_or_eligibility_mismatch():
+    """题目集合或某题全部降级时不得生成看似可比的总体提升。"""
+    baseline = _compare_report([_latency_row("q1", latency_ms=100)])
+    different = _compare_report([_latency_row("q2", latency_ms=100)])
+    with pytest.raises(ValueError, match="query_id"):
+        compare_performance_reports(baseline, different)
+
+    degraded = _compare_report([_latency_row("q1", latency_ms=100, degraded=True)])
+    with pytest.raises(ValueError, match="query_id|eligible"):
+        compare_performance_reports(baseline, degraded)
+
+
+def test_performance_baseline_zero_latency_has_no_infinite_ratio():
+    """零基线仅保留绝对差值，比例阈值的不可比较必须显式报错。"""
+    baseline = _compare_report([_latency_row("q1", latency_ms=0)])
+    current = _compare_report([_latency_row("q1", latency_ms=100)])
+
+    result = compare_performance_reports(baseline, current)
+
+    assert result["overall"]["ratio"]["p95_ms"] is None
+    assert result["per_query"][0]["delta_ratio"] is None
+    with pytest.raises(ValueError, match="ratio|p95"):
+        compare_performance_reports(baseline, current, max_p95_regression_ratio=0.1)
+
+
+def test_performance_regression_thresholds_report_pass_fail():
+    """双阈值必须同时超限才失败；无阈值仅报告，负阈值拒绝。"""
+    baseline = _compare_report([_latency_row("q1", latency_ms=100)])
+    current = _compare_report([_latency_row("q1", latency_ms=200)])
+
+    assert compare_performance_reports(baseline, current)["status"] == "report"
+    assert compare_performance_reports(baseline, current, max_p95_regression_ms=150)["status"] == "pass"
+    assert compare_performance_reports(baseline, current, max_p95_regression_ms=50)["status"] == "fail"
+    assert compare_performance_reports(baseline, current, max_p95_regression_ratio=1.5)["status"] == "pass"
+    assert compare_performance_reports(baseline, current, max_p95_regression_ratio=0.5)["status"] == "fail"
+    # 只有一个条件超限时不失败，避免小绝对值或小比例单独触发误报。
+    assert compare_performance_reports(
+        baseline, current, max_p95_regression_ms=150, max_p95_regression_ratio=0.5
+    )["status"] == "pass"
+    assert compare_performance_reports(
+        baseline, current, max_p95_regression_ms=50, max_p95_regression_ratio=1.5
+    )["status"] == "pass"
+    assert compare_performance_reports(
+        baseline, current, max_p95_regression_ms=50, max_p95_regression_ratio=0.5
+    )["status"] == "fail"
+    with pytest.raises(ValueError, match="max_p95_regression_ms"):
+        compare_performance_reports(baseline, current, max_p95_regression_ms=-1)
+    with pytest.raises(ValueError, match="max_p95_regression_ratio"):
+        compare_performance_reports(baseline, current, max_p95_regression_ratio=-0.1)
+
+
+def test_performance_baseline_requires_performance_and_protocol():
+    baseline = _compare_report([_latency_row(latency_ms=100)])
+    missing_performance = copy.deepcopy(baseline)
+    del missing_performance["user_path"]["performance"]
+    with pytest.raises(ValueError, match="performance"):
+        compare_performance_reports(baseline, missing_performance)
+
+    missing_protocol = copy.deepcopy(baseline)
+    del missing_protocol["performance_protocol"]
+    with pytest.raises(ValueError, match="performance_protocol"):
+        compare_performance_reports(baseline, missing_protocol)
+
+
+def _cli_args(parser, dataset, output, **overrides):
+    values = {
+        "mode": "mcp",
+        "dataset": str(dataset),
+        "output": str(output),
+        "snapshot_id": "synthetic-snapshot",
+        "schema_head": "0010_code_id_idx",
+        "mcp_url": "http://memlake-test.example/mcp",
+        "mcp_key": "caller-provided-key",
+        "mcp_test_environment": True,
+        "embedding_model": "synthetic-embedding",
+        "reranker_model": "synthetic-reranker",
+        "repeat": 1,
+        "warmup": 0,
+        **overrides,
+    }
+    args = parser.parse_args(
+        [
+            "--mode", values["mode"],
+            "--dataset", values["dataset"],
+            "--output", values["output"],
+            "--snapshot-id", values["snapshot_id"],
+            "--schema-head", values["schema_head"],
+            "--mcp-url", values["mcp_url"],
+            "--mcp-key", values["mcp_key"],
+            "--mcp-test-environment",
+            "--embedding-model", values["embedding_model"],
+            "--reranker-model", values["reranker_model"],
+            "--repeat", str(values["repeat"]),
+            "--warmup", str(values["warmup"]),
+        ]
+    )
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
+
+
+def test_cli_baseline_report_path_must_stay_local(tmp_path, monkeypatch):
+    """基线输入也必须位于 ignored docs/plan，防止读取/泄露任意业务文件。"""
+    from scripts.retrieval_benchmark import REPO_ROOT, build_parser, main
+
+    parser = build_parser()
+    (REPO_ROOT / "docs" / "plan").mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=REPO_ROOT / "docs" / "plan") as directory:
+        args = _cli_args(
+            parser,
+            Path(directory) / "dataset.jsonl",
+            Path(directory) / "report.json",
+            baseline_report=str(tmp_path / "outside.json"),
+        )
+        monkeypatch.setattr("sys.argv", ["retrieval_benchmark.py"] + _argv_from_args(args))
+        monkeypatch.setattr(
+            "scripts.retrieval_benchmark._async_main",
+            lambda _args: pytest.fail("路径校验前不得执行 Benchmark"),
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+        assert exc_info.value.code == 2
+
+
+def test_cli_performance_exit_codes_and_report_persistence(monkeypatch):
+    """report/pass 为 0，fail 为 3 且报告落盘；consistency fail 仍为 2。"""
+    from scripts.retrieval_benchmark import (
+        REPO_ROOT,
+        _async_main,
+        build_parser,
+        main,
+    )
+
+    parser = build_parser()
+    (REPO_ROOT / "docs" / "plan").mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=REPO_ROOT / "docs" / "plan") as directory:
+        root = Path(directory)
+        dataset = root / "dataset.jsonl"
+        dataset.write_text(json.dumps(_query_dict()) + "\n", encoding="utf-8")
+        query = load_dataset(dataset).queries[0]
+        rows = [
+            evaluate_query(query, [], latency_ms=100, latency_basis="client_e2e"),
+        ]
+
+        async def fake_runner(_queries, **_kwargs):
+            return rows
+
+        monkeypatch.setattr("scripts.retrieval_benchmark.run_mcp_queries", fake_runner)
+        baseline_args = _cli_args(parser, dataset, root / "baseline.json")
+        baseline_report = asyncio.run(_async_main(baseline_args))
+        baseline_path = root / "baseline.json"
+        baseline_path.write_text(json.dumps(baseline_report), encoding="utf-8")
+        rows[:] = [evaluate_query(query, [], latency_ms=200, latency_basis="client_e2e")]
+
+        for threshold, expected_status, expected_code in (
+            (None, "report", 0),
+            (250.0, "pass", 0),
+            (50.0, "fail", 3),
+        ):
+            output = root / f"current-{expected_status}.json"
+            overrides = {"baseline_report": str(baseline_path)}
+            if threshold is not None:
+                overrides["max_p95_regression_ms"] = threshold
+            args = _cli_args(parser, dataset, output, **overrides)
+            monkeypatch.setattr("sys.argv", ["retrieval_benchmark.py"] + _argv_from_args(args))
+            if expected_code:
+                with pytest.raises(SystemExit) as exc_info:
+                    main()
+                assert exc_info.value.code == expected_code
+            else:
+                main()
+            saved = json.loads(output.read_text(encoding="utf-8"))
+            assert saved["performance_comparison"]["status"] == expected_status
+
+        # 既有 consistency 退出码不被新性能门禁覆盖。
+        async def fake_consistency(_args):
+            return {"consistency": {"status": "fail"}}
+
+        monkeypatch.setattr("scripts.retrieval_benchmark._async_main", fake_consistency)
+        output = root / "consistency.json"
+        args = _cli_args(parser, dataset, output)
+        monkeypatch.setattr("sys.argv", ["retrieval_benchmark.py"] + _argv_from_args(args))
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+        assert exc_info.value.code == 2
+        assert output.exists()
+
+
+def _argv_from_args(args):
+    """将 Namespace 转成 CLI 参数；仅测试辅助，避免 shell/真实服务。"""
+    argv = []
+    flags = {
+        "mode": "--mode",
+        "dataset": "--dataset",
+        "output": "--output",
+        "snapshot_id": "--snapshot-id",
+        "schema_head": "--schema-head",
+        "mcp_url": "--mcp-url",
+        "mcp_key": "--mcp-key",
+        "embedding_model": "--embedding-model",
+        "reranker_model": "--reranker-model",
+        "baseline_report": "--baseline-report",
+        "max_p95_regression_ms": "--max-p95-regression-ms",
+        "max_p95_regression_ratio": "--max-p95-regression-ratio",
+        "repeat": "--repeat",
+        "warmup": "--warmup",
+    }
+    for key, flag in flags.items():
+        value = getattr(args, key, None)
+        if value is not None:
+            argv.extend([flag, str(value)])
+    if args.mcp_test_environment:
+        argv.append("--mcp-test-environment")
+    return argv
+
+
+def test_cli_rejects_negative_regression_threshold(monkeypatch):
+    from scripts.retrieval_benchmark import REPO_ROOT, build_parser, main
+
+    parser = build_parser()
+    (REPO_ROOT / "docs" / "plan").mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=REPO_ROOT / "docs" / "plan") as directory:
+        root = Path(directory)
+        dataset = root / "dataset.jsonl"
+        dataset.write_text(json.dumps(_query_dict()) + "\n", encoding="utf-8")
+        args = _cli_args(
+            parser, dataset, root / "negative.json", max_p95_regression_ms=-1.0
+        )
+        monkeypatch.setattr("sys.argv", ["retrieval_benchmark.py"] + _argv_from_args(args))
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+        assert exc_info.value.code == 1

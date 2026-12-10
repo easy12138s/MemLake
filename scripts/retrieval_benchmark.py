@@ -462,6 +462,195 @@ def aggregate_performance(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _report_rows(report: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    if not isinstance(report.get("performance_protocol"), Mapping):
+        raise ValueError("报告缺少 performance_protocol，无法比较")
+    user_path = report.get("user_path")
+    if not isinstance(user_path, Mapping) or "performance" not in user_path:
+        raise ValueError("报告缺少 user_path.performance，无法比较")
+    rows = user_path.get("queries")
+    if not isinstance(rows, list):
+        raise ValueError("报告缺少 user_path.queries 原始行")
+    return rows
+
+
+def _eligible_rows(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    return [
+        row
+        for row in rows
+        if row.get("result_status", "success") == "success"
+        and not row.get("degraded", False)
+        and row.get("latency_basis") == "client_e2e"
+    ]
+
+
+def _validate_performance_compatibility(
+    baseline: Mapping[str, Any], current: Mapping[str, Any]
+) -> None:
+    baseline_fp = baseline.get("fingerprint")
+    current_fp = current.get("fingerprint")
+    if not isinstance(baseline_fp, Mapping) or not isinstance(current_fp, Mapping):
+        raise ValueError("报告缺少 fingerprint")
+    # commit 是预期变化项，整体 fingerprint.sha256 因而不适合直接比较。
+    for field in (
+        "schema_head",
+        "dataset_sha256",
+        "snapshot_id",
+        "corpus_fingerprint",
+        "configurations",
+    ):
+        if baseline_fp.get(field) != current_fp.get(field):
+            raise ValueError(f"基线与当前 {field} 不一致")
+    for parent, fields in (
+        ("embedding", ("model", "dimension")),
+        ("reranker", ("enabled", "model", "top_k")),
+    ):
+        baseline_config = baseline_fp.get(parent) or {}
+        current_config = current_fp.get(parent) or {}
+        for field in fields:
+            if baseline_config.get(field) != current_config.get(field):
+                raise ValueError(f"基线与当前 {parent}.{field} 不一致")
+    baseline_protocol = baseline["performance_protocol"]
+    current_protocol = current["performance_protocol"]
+    for field in ("repeat", "warmup", "concurrency"):
+        if baseline_protocol.get(field) != current_protocol.get(field):
+            raise ValueError(f"基线与当前 performance_protocol.{field} 不一致")
+
+
+def _query_latency_medians(
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[str, float]:
+    grouped: dict[str, list[float]] = {}
+    for row in rows:
+        grouped.setdefault(str(row["query_id"]), []).append(float(row["latency_ms"]))
+    return {
+        query_id: percentile(latencies, 0.5) or 0.0
+        for query_id, latencies in grouped.items()
+    }
+
+
+def _performance_deltas(
+    baseline: Mapping[str, Any], current: Mapping[str, Any]
+) -> tuple[dict[str, float | None], dict[str, float | None]]:
+    delta: dict[str, float | None] = {}
+    ratio: dict[str, float | None] = {}
+    for field in ("mean_ms", "p50_ms", "p95_ms", "p99_ms", "max_ms"):
+        before = baseline.get(field)
+        after = current.get(field)
+        if before is None or after is None:
+            delta[field] = None
+            ratio[field] = None
+            continue
+        delta[field] = round(float(after) - float(before), 3)
+        ratio[field] = (
+            round(delta[field] / float(before), 6) if float(before) != 0 else None
+        )
+    return delta, ratio
+
+
+def _quality_deltas(
+    baseline: Mapping[str, Any], current: Mapping[str, Any]
+) -> dict[str, float]:
+    try:
+        before = baseline["user_path"]["metrics"]["overall"]
+        after = current["user_path"]["metrics"]["overall"]
+    except (KeyError, TypeError) as exc:
+        raise ValueError("报告缺少 user_path.metrics.overall") from exc
+    return {
+        name: round(float(after[name]) - float(before[name]), 6)
+        for name in METRIC_NAMES
+    }
+
+
+def compare_performance_reports(
+    baseline: Mapping[str, Any],
+    current: Mapping[str, Any],
+    *,
+    max_p95_regression_ms: float | None = None,
+    max_p95_regression_ratio: float | None = None,
+) -> dict[str, Any]:
+    """比较同条件报告；无阈值只报告，双阈值同时超限才判定回归。"""
+    for name, value in (
+        ("max_p95_regression_ms", max_p95_regression_ms),
+        ("max_p95_regression_ratio", max_p95_regression_ratio),
+    ):
+        if value is not None and (
+            not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise ValueError(f"{name} 必须是非负有限数值")
+
+    baseline_all_rows = _report_rows(baseline)
+    current_all_rows = _report_rows(current)
+    baseline_rows = _eligible_rows(baseline_all_rows)
+    current_rows = _eligible_rows(current_all_rows)
+    _validate_performance_compatibility(baseline, current)
+    baseline_queries = _query_latency_medians(baseline_rows)
+    current_queries = _query_latency_medians(current_rows)
+    if set(baseline_queries) != set(current_queries) or not baseline_queries:
+        raise ValueError("基线与当前 eligible query_id 集合不一致")
+
+    baseline_performance = aggregate_performance(baseline_all_rows)
+    current_performance = aggregate_performance(current_all_rows)
+    delta, ratio = _performance_deltas(
+        baseline_performance["overall"], current_performance["overall"]
+    )
+    per_query = []
+    for query_id in sorted(baseline_queries):
+        before = baseline_queries[query_id]
+        after = current_queries[query_id]
+        difference = round(after - before, 3)
+        per_query.append(
+            {
+                "query_id": query_id,
+                "baseline_ms": before,
+                "current_ms": after,
+                "delta_ms": difference,
+                "delta_ratio": (
+                    round(difference / before, 6) if before != 0 else None
+                ),
+            }
+        )
+
+    baseline_p95 = baseline_performance["overall"]["p95_ms"]
+    delta_p95 = delta["p95_ms"]
+    ratio_p95 = ratio["p95_ms"]
+    if max_p95_regression_ratio is not None and not baseline_p95:
+        raise ValueError("baseline p95 为 0/None，不能应用 ratio 阈值")
+    absolute_exceeded = (
+        max_p95_regression_ms is not None
+        and delta_p95 is not None
+        and delta_p95 > max_p95_regression_ms
+    )
+    relative_exceeded = (
+        max_p95_regression_ratio is not None
+        and ratio_p95 is not None
+        and ratio_p95 > max_p95_regression_ratio
+    )
+    if max_p95_regression_ms is None and max_p95_regression_ratio is None:
+        status = "report"
+    elif max_p95_regression_ms is not None and max_p95_regression_ratio is not None:
+        status = "fail" if absolute_exceeded and relative_exceeded else "pass"
+    else:
+        status = "fail" if absolute_exceeded or relative_exceeded else "pass"
+    return {
+        "status": status,
+        "overall": {
+            "baseline": baseline_performance["overall"],
+            "current": current_performance["overall"],
+            "delta": delta,
+            "ratio": ratio,
+        },
+        "per_query": per_query,
+        "quality_deltas": _quality_deltas(baseline, current),
+        "excluded": {
+            "baseline": baseline_performance["excluded"],
+            "current": current_performance["excluded"],
+        },
+    }
+
+
 def engine_top_k(top_n: int) -> int:
     """复现 _run_hybrid_search 的候选池联动；数据集 top_n 已限制在 1..200。"""
     return min(max(top_n, 50), 500)
@@ -1103,6 +1292,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("repeat 必须是正整数")
     if type(args.warmup) is not int or args.warmup < 0:
         raise ValueError("warmup 必须是非负整数")
+    for name in ("max_p95_regression_ms", "max_p95_regression_ratio"):
+        value = getattr(args, name, None)
+        if value is not None and (not math.isfinite(value) or value < 0):
+            raise ValueError(f"{name} 必须是非负有限数值")
     if args.mode in {"mcp", "compare"}:
         for name in ("mcp_url", "mcp_key", "schema_head"):
             if not getattr(args, name):
@@ -1222,6 +1415,14 @@ async def _async_main(args: argparse.Namespace) -> dict[str, Any]:
         report["ablation"] = _variant_report(ablation.rows)
     if args.mode == "compare":
         report["consistency"] = _consistency(mcp_rows, ablation.rows if ablation else [])
+    if args.baseline_report:
+        baseline = json.loads(Path(args.baseline_report).read_text(encoding="utf-8"))
+        report["performance_comparison"] = compare_performance_reports(
+            baseline,
+            report,
+            max_p95_regression_ms=args.max_p95_regression_ms,
+            max_p95_regression_ratio=args.max_p95_regression_ratio,
+        )
     return report
 
 
@@ -1247,6 +1448,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--statement-timeout-ms", type=int, default=30_000)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--warmup", type=int, default=0)
+    parser.add_argument("--baseline-report")
+    parser.add_argument("--max-p95-regression-ms", type=float)
+    parser.add_argument("--max-p95-regression-ratio", type=float)
     return parser
 
 
@@ -1257,6 +1461,11 @@ def main() -> None:
     docs_plan = (REPO_ROOT / "docs" / "plan").resolve()
     if not output.is_relative_to(docs_plan):
         parser.error("--output 必须位于 docs/plan，防止真实业务标题/ID 写入可跟踪文件")
+    if args.baseline_report:
+        baseline_path = Path(args.baseline_report).resolve()
+        if not baseline_path.is_relative_to(docs_plan):
+            parser.error("--baseline-report 必须位于 docs/plan，防止读取可跟踪业务报告")
+        args.baseline_report = str(baseline_path)
     try:
         report = asyncio.run(_async_main(args))
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -1265,6 +1474,8 @@ def main() -> None:
         parser.exit(1, f"retrieval benchmark failed: {type(exc).__name__}: {exc}\n")
     if report.get("consistency", {}).get("status") == "fail":
         parser.exit(2, f"retrieval benchmark consistency failed; see {output}\n")
+    if report.get("performance_comparison", {}).get("status") == "fail":
+        parser.exit(3, f"retrieval benchmark performance regression; see {output}\n")
     print(str(output))
 
 
