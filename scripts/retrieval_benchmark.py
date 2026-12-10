@@ -296,6 +296,9 @@ def evaluate_query(
     fused_pool: int | None = None,
     candidates: int | None = None,
     candidate_basis: str = "final_ranking_only",
+    latency_basis: str = "unspecified",
+    run_index: int = 1,
+    result_status: str = "success",
 ) -> dict[str, Any]:
     """生成单题排名与指标；node_type 指标保留完整用户排名，仅缩小正相关集合。"""
     ranked_ids = [str(hit["node_id"]) for hit in hits]
@@ -349,6 +352,9 @@ def evaluate_query(
         "degraded": degraded,
         "degraded_reason": degraded_reason,
         "latency_ms": round(float(latency_ms), 3),
+        "latency_basis": latency_basis,
+        "run_index": run_index,
+        "result_status": result_status,
         "reranker": dict(
             reranker
             or {"status": "not_executed", "executed": False, "calls": 0, "fallbacks": 0}
@@ -394,6 +400,65 @@ def aggregate_metrics(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "query_type_macro": _mean_group_summaries(query_type_summaries),
         "by_node_type": node_type_summaries,
         "node_type_macro": _mean_group_summaries(node_type_summaries),
+    }
+
+
+def percentile(values: Sequence[float], q: float) -> float | None:
+    """与 PostgreSQL percentile_cont 一致的线性插值；空样本为 None。"""
+    if not values:
+        return None
+    ordered = sorted(float(value) for value in values)
+    rank = q * (len(ordered) - 1)
+    lower = math.floor(rank)
+    upper = math.ceil(rank)
+    fraction = rank - lower
+    result = ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
+    return round(result, 3)
+
+
+def _performance_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    latencies = [float(row["latency_ms"]) for row in rows]
+    return {
+        "sample_count": len(rows),
+        "mean_ms": (
+            round(sum(latencies) / len(latencies), 3) if latencies else None
+        ),
+        "p50_ms": percentile(latencies, 0.5),
+        "p95_ms": percentile(latencies, 0.95),
+        "p99_ms": percentile(latencies, 0.99),
+        "max_ms": round(max(latencies), 3) if latencies else None,
+    }
+
+
+def aggregate_performance(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """聚合正常客户端延迟，并显式保留被排除样本的分类计数。"""
+    eligible: list[Mapping[str, Any]] = []
+    excluded = {"error": 0, "degraded": 0, "non_client_e2e": 0}
+    for row in rows:
+        if row.get("result_status", "success") != "success":
+            excluded["error"] += 1
+        elif row.get("degraded", False):
+            excluded["degraded"] += 1
+        elif row.get("latency_basis") != "client_e2e":
+            excluded["non_client_e2e"] += 1
+        else:
+            eligible.append(row)
+
+    by_tool: dict[str, list[Mapping[str, Any]]] = {}
+    by_query_type: dict[str, list[Mapping[str, Any]]] = {}
+    for row in eligible:
+        by_tool.setdefault(str(row.get("tool", "unknown")), []).append(row)
+        by_query_type.setdefault(str(row.get("query_type", "unknown")), []).append(row)
+    return {
+        "overall": _performance_summary(eligible),
+        "by_tool": {
+            name: _performance_summary(group) for name, group in sorted(by_tool.items())
+        },
+        "by_query_type": {
+            name: _performance_summary(group)
+            for name, group in sorted(by_query_type.items())
+        },
+        "excluded": {**excluded, "total": sum(excluded.values())},
     }
 
 
@@ -505,12 +570,18 @@ async def run_mcp_queries(
     mcp_url: str,
     mcp_key: str,
     client_factory: Any = None,
+    repeat: int = 1,
+    warmup: int = 0,
 ) -> list[dict[str, Any]]:
     """通过真实 HTTP FastMCP 调用链逐题执行；client_factory 仅供合成单测。"""
     if not mcp_url.startswith(("http://", "https://")):
         raise ValueError("mcp_url 必须是显式 HTTP(S) URL")
     if not mcp_key:
         raise ValueError("调用方必须显式提供 MCP Key")
+    if type(repeat) is not int or repeat < 1:
+        raise ValueError("repeat 必须是正整数")
+    if type(warmup) is not int or warmup < 0:
+        raise ValueError("warmup 必须是非负整数")
     if client_factory is None:
         client_context = create_http_mcp_client(mcp_url, mcp_key)
     else:
@@ -519,34 +590,40 @@ async def run_mcp_queries(
     rows: list[dict[str, Any]] = []
     async with client_context as client:
         for query in queries:
-            started = time.perf_counter()
-            result = await client.call_tool(query.tool, build_mcp_arguments(query))
-            latency_ms = (time.perf_counter() - started) * 1000
-            payload = _mcp_payload(result)
-            fused = payload.get("fused", [])
-            if not isinstance(fused, list):
-                raise ValueError(f"MCP {query.query_id} 响应 fused 不是数组")
-            rows.append(
-                evaluate_query(
-                    query,
-                    fused,
-                    degraded=bool(payload.get("degraded", False)),
-                    degraded_reason=payload.get("degraded_reason"),
-                    latency_ms=latency_ms,
-                    reranker={
-                        "status": "not_observable_over_mcp",
-                        "executed": None,
-                        "calls": None,
-                        "fallbacks": None,
-                    },
-                    fused_pool=None,
-                    candidates=payload.get("candidates_total"),
-                    candidate_basis=(
-                        "mcp candidates_total=min_score过滤后/top_n截断前；"
-                        "fused_pool未由MCP出参暴露"
-                    ),
+            for _ in range(warmup):
+                await client.call_tool(query.tool, build_mcp_arguments(query))
+            for run_index in range(1, repeat + 1):
+                started = time.perf_counter()
+                result = await client.call_tool(query.tool, build_mcp_arguments(query))
+                latency_ms = (time.perf_counter() - started) * 1000
+                payload = _mcp_payload(result)
+                fused = payload.get("fused", [])
+                if not isinstance(fused, list):
+                    raise ValueError(f"MCP {query.query_id} 响应 fused 不是数组")
+                rows.append(
+                    evaluate_query(
+                        query,
+                        fused,
+                        degraded=bool(payload.get("degraded", False)),
+                        degraded_reason=payload.get("degraded_reason"),
+                        latency_ms=latency_ms,
+                        latency_basis="client_e2e",
+                        run_index=run_index,
+                        result_status="success",
+                        reranker={
+                            "status": "not_observable_over_mcp",
+                            "executed": None,
+                            "calls": None,
+                            "fallbacks": None,
+                        },
+                        fused_pool=None,
+                        candidates=payload.get("candidates_total"),
+                        candidate_basis=(
+                            "mcp candidates_total=min_score过滤后/top_n截断前；"
+                            "fused_pool未由MCP出参暴露"
+                        ),
+                    )
                 )
-            )
     return rows
 
 
@@ -952,6 +1029,9 @@ async def run_ablation_queries(
                     degraded_reason="; ".join(f"{key}: {value}" for key, value in degraded.items())
                     or None,
                     latency_ms=latency_ms,
+                    latency_basis="shared_sequential_ablation_not_variant_comparable",
+                    run_index=1,
+                    result_status="success",
                     reranker=reranker_actual
                     if variant == "rrf_rerank"
                     else {"status": "not_applicable", "executed": False, "calls": 0, "fallbacks": 0},
@@ -1019,6 +1099,10 @@ def _consistency(mcp_rows: Sequence[Mapping[str, Any]], ablation_rows: Sequence[
 
 
 def _validate_args(args: argparse.Namespace) -> None:
+    if type(args.repeat) is not int or args.repeat < 1:
+        raise ValueError("repeat 必须是正整数")
+    if type(args.warmup) is not int or args.warmup < 0:
+        raise ValueError("warmup 必须是非负整数")
     if args.mode in {"mcp", "compare"}:
         for name in ("mcp_url", "mcp_key", "schema_head"):
             if not getattr(args, name):
@@ -1040,7 +1124,11 @@ async def _async_main(args: argparse.Namespace) -> dict[str, Any]:
     ablation: AblationRunResult | None = None
     if args.mode in {"mcp", "compare"}:
         mcp_rows = await run_mcp_queries(
-            dataset.queries, mcp_url=args.mcp_url, mcp_key=args.mcp_key
+            dataset.queries,
+            mcp_url=args.mcp_url,
+            mcp_key=args.mcp_key,
+            repeat=args.repeat,
+            warmup=args.warmup,
         )
     if args.mode in {"ablation", "compare"}:
         ablation = await run_ablation_queries(
@@ -1118,9 +1206,18 @@ async def _async_main(args: argparse.Namespace) -> dict[str, Any]:
             "mcp": "explicit HTTP only; independent *_test attested by caller; no in-process app/lifespan",
             "ablation": "explicit DSN; default_transaction_read_only=on; SELECT/search only; no commit",
         },
+        "performance_protocol": {
+            "repeat": args.repeat,
+            "warmup": args.warmup,
+            "concurrency": 1,
+        },
     }
     if mcp_rows:
-        report["user_path"] = {"metrics": aggregate_metrics(mcp_rows), "queries": mcp_rows}
+        report["user_path"] = {
+            "metrics": aggregate_metrics(mcp_rows),
+            "performance": aggregate_performance(mcp_rows),
+            "queries": mcp_rows,
+        }
     if ablation:
         report["ablation"] = _variant_report(ablation.rows)
     if args.mode == "compare":
@@ -1148,6 +1245,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reranker", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--reranker-top-k", type=int, default=DEFAULT_RERANK_TOP_K)
     parser.add_argument("--statement-timeout-ms", type=int, default=30_000)
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--warmup", type=int, default=0)
     return parser
 
 

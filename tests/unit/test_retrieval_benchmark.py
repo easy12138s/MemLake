@@ -12,12 +12,15 @@ from scripts.retrieval_benchmark import (
     METRIC_NAMES,
     RerankTrackingClient,
     aggregate_metrics,
+    aggregate_performance,
     assemble_ablation_rankings,
     build_fingerprint,
+    build_mcp_arguments,
     engine_top_k,
     evaluate_query,
     evaluate_ranking,
     load_dataset,
+    percentile,
     read_only_database_url,
     run_mcp_queries,
 )
@@ -546,3 +549,209 @@ async def test_rerank_tracker_counts_real_calls_successes_and_fallbacks():
     assert working.actual["executed"] is True
     assert working.actual["calls"] == 1
     assert working.actual["fallbacks"] == 0
+
+
+def _latency_row(
+    query_id="q1",
+    *,
+    tool="search_code_snippets",
+    query_type="natural_language",
+    latency_ms=100.0,
+    degraded=False,
+    latency_basis="client_e2e",
+    result_status="success",
+):
+    return {
+        "query_id": query_id,
+        "tool": tool,
+        "query_type": query_type,
+        "latency_ms": latency_ms,
+        "degraded": degraded,
+        "latency_basis": latency_basis,
+        "result_status": result_status,
+    }
+
+
+def test_performance_percentiles_and_degraded_exclusion():
+    """主分位数只用正常客户端样本；异常/降级/非客户端样本分类保留。"""
+    rows = [
+        _latency_row("q1", latency_ms=100),
+        _latency_row("q2", latency_ms=200),
+        _latency_row("q3", latency_ms=300),
+        _latency_row("q4", latency_ms=400),
+        _latency_row("degraded", latency_ms=1, degraded=True),
+        _latency_row("error", latency_ms=2, result_status="error"),
+        _latency_row(
+            "ablation",
+            latency_ms=3,
+            latency_basis="shared_sequential_ablation_not_variant_comparable",
+        ),
+    ]
+
+    result = aggregate_performance(rows)
+
+    assert result["overall"] == {
+        "sample_count": 4,
+        "mean_ms": 250.0,
+        "p50_ms": 250.0,
+        "p95_ms": 385.0,
+        "p99_ms": 397.0,
+        "max_ms": 400.0,
+    }
+    assert result["by_tool"]["search_code_snippets"]["p50_ms"] == 250.0
+    assert result["by_query_type"]["natural_language"]["p95_ms"] == 385.0
+    assert result["excluded"] == {
+        "total": 3,
+        "error": 1,
+        "degraded": 1,
+        "non_client_e2e": 1,
+    }
+    assert percentile([], 0.5) is None
+    assert percentile([100, 200, 300, 400], 0.5) == 250.0
+    assert aggregate_performance([])["overall"]["p50_ms"] is None
+
+
+def test_performance_groups_are_independent():
+    """不同工具和查询类型分别聚合，不能混入同一总体后冒充分组指标。"""
+    rows = [
+        _latency_row("q1", latency_ms=100),
+        _latency_row("q2", latency_ms=200),
+        _latency_row(
+            "q3",
+            tool="search_similar_requirements",
+            query_type="troubleshooting",
+            latency_ms=50,
+        ),
+    ]
+
+    result = aggregate_performance(rows)
+
+    assert result["by_tool"]["search_code_snippets"]["p50_ms"] == 150.0
+    assert result["by_tool"]["search_similar_requirements"]["p50_ms"] == 50.0
+    assert result["by_query_type"]["natural_language"]["p50_ms"] == 150.0
+    assert result["by_query_type"]["troubleshooting"]["p50_ms"] == 50.0
+
+
+def test_ablation_shared_latency_is_not_variant_performance():
+    """消融共享耗时不能进入性能排名，但原质量聚合保持不变。"""
+    quality = _row("ablation", "natural_language", 0.5, {"CodeSnippet": 0.5})
+    rows = [
+        {
+            **quality,
+            "latency_ms": 100,
+            "latency_basis": "shared_sequential_ablation_not_variant_comparable",
+            "degraded": False,
+            "result_status": "success",
+        }
+    ]
+
+    performance = aggregate_performance(rows)
+    metrics = aggregate_metrics(rows)
+
+    assert performance["overall"]["sample_count"] == 0
+    assert performance["overall"]["p50_ms"] is None
+    assert performance["excluded"]["non_client_e2e"] == 1
+    assert metrics["overall"]["recall@5"] == 0.5
+
+
+async def test_mcp_runner_repeats_measured_rows_and_excludes_warmup(tmp_path):
+    """每题 2 次预热 + 3 次测量只产出 3 行，run_index 连续且默认参数不变。"""
+    query = load_dataset_from_dicts([_query_dict()], tmp_path).queries[0]
+    calls = []
+
+    class FakeClient:
+        def __init__(self, url, *, headers):
+            assert url == "http://memlake-test.example/mcp"
+            assert headers == {"X-MCP-Key": "caller-provided-key"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def call_tool(self, tool, arguments):
+            calls.append((tool, arguments))
+            return SimpleNamespace(
+                structured_content={
+                    "fused": [],
+                    "returned": 0,
+                    "candidates_total": 0,
+                    "degraded": False,
+                }
+            )
+
+    results = await run_mcp_queries(
+        [query],
+        mcp_url="http://memlake-test.example/mcp",
+        mcp_key="caller-provided-key",
+        client_factory=FakeClient,
+        repeat=3,
+        warmup=2,
+    )
+
+    assert len(calls) == 5
+    assert len(results) == 3
+    assert [row["run_index"] for row in results] == [1, 2, 3]
+    assert {row["latency_basis"] for row in results} == {"client_e2e"}
+    assert {row["result_status"] for row in results} == {"success"}
+    assert calls[0][1] == build_mcp_arguments(query)
+
+
+@pytest.mark.parametrize("overrides", [{"repeat": 0}, {"repeat": -1}, {"warmup": -1}])
+async def test_mcp_runner_rejects_invalid_rounds(overrides, tmp_path):
+    query = load_dataset_from_dicts([_query_dict()], tmp_path).queries[0]
+    with pytest.raises(ValueError, match="repeat|warmup"):
+        await run_mcp_queries(
+            [query],
+            mcp_url="http://memlake-test.example/mcp",
+            mcp_key="caller-provided-key",
+            client_factory=object(),
+            **overrides,
+        )
+
+
+async def test_report_contains_performance_protocol_and_aggregates(tmp_path, monkeypatch):
+    """CLI 参数进入报告协议，user_path 同时保留质量与性能结果。"""
+    from scripts.retrieval_benchmark import _async_main, build_parser
+
+    dataset_path = tmp_path / "dataset.jsonl"
+    dataset_path.write_text(json.dumps(_query_dict()) + "\n", encoding="utf-8")
+    query = load_dataset(dataset_path).queries[0]
+    measured = evaluate_query(
+        query,
+        [],
+        latency_ms=12.5,
+        latency_basis="client_e2e",
+        result_status="success",
+    )
+
+    async def fake_runner(_queries, **kwargs):
+        assert kwargs["repeat"] == 3
+        assert kwargs["warmup"] == 2
+        return [measured]
+
+    monkeypatch.setattr("scripts.retrieval_benchmark.run_mcp_queries", fake_runner)
+    args = build_parser().parse_args(
+        [
+            "--mode", "mcp",
+            "--dataset", str(dataset_path),
+            "--output", str(tmp_path / "report.json"),
+            "--snapshot-id", "synthetic-snapshot",
+            "--schema-head", "0010_code_id_idx",
+            "--mcp-url", "http://memlake-test.example/mcp",
+            "--mcp-key", "caller-provided-key",
+            "--mcp-test-environment",
+            "--embedding-model", "synthetic-embedding",
+            "--reranker-model", "synthetic-reranker",
+            "--repeat", "3",
+            "--warmup", "2",
+        ]
+    )
+
+    report = await _async_main(args)
+
+    assert report["performance_protocol"] == {"repeat": 3, "warmup": 2, "concurrency": 1}
+    assert report["user_path"]["performance"]["overall"]["p50_ms"] == 12.5
+    assert len(report["user_path"]["queries"]) == 1
+    assert report["user_path"]["metrics"]["overall"]["count"] == 1
