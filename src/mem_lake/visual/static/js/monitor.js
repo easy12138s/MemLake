@@ -29,6 +29,40 @@ export async function render(root) {
       <article class="${CARD_CLASS}"><h3 class="text-sm font-medium mb-4">工具调用速率（次/分钟）</h3><div class="chart" style="width:100%;height:256px;"></div></article>
       <article class="${CARD_CLASS}"><h3 class="text-sm font-medium mb-4">工具耗时分位（ms）</h3><div class="chart" style="width:100%;height:256px;"></div></article>
     </section>
+    <section id="search-performance" class="mb-6">
+      <div class="flex flex-wrap items-center gap-2 mb-3">
+        <h3 class="text-base font-semibold">检索性能</h3>
+        <span id="search-perf-note" class="text-xs text-[var(--ml-ink-3)]">真实审计时间窗口</span>
+      </div>
+      <div id="search-perf-cards" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mb-4"></div>
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
+        <article class="${CARD_CLASS}">
+          <h4 class="text-sm font-medium mb-4">窗口耗时分位（ms）</h4>
+          <div id="search-perf-chart" style="width:100%;height:256px;"></div>
+        </article>
+        <article class="${CARD_CLASS}">
+          <h4 class="text-sm font-medium mb-3">按工具</h4>
+          <div class="overflow-x-auto"><table class="w-full text-[13px]">
+            <thead><tr><th class="text-left py-1.5">工具</th><th class="text-right py-1.5">样本</th><th class="text-right py-1.5">p50</th><th class="text-right py-1.5">p95</th><th class="text-right py-1.5">p99</th></tr></thead>
+            <tbody id="search-perf-tools"></tbody>
+          </table></div>
+        </article>
+      </div>
+      <article class="${CARD_CLASS} mb-4">
+        <h4 class="text-sm font-medium mb-3">按检索阶段（ms）</h4>
+        <div class="overflow-x-auto"><table class="w-full text-[13px]">
+          <thead><tr><th class="text-left py-1.5">阶段</th><th class="text-right py-1.5">执行样本</th><th class="text-right py-1.5">p50</th><th class="text-right py-1.5">p95</th></tr></thead>
+          <tbody id="search-perf-phases"></tbody>
+        </table></div>
+      </article>
+      <article class="${CARD_CLASS}">
+        <h4 class="text-sm font-medium mb-3">最慢检索调用</h4>
+        <div class="overflow-x-auto"><table class="w-full text-[13px]">
+          <thead><tr><th class="text-left py-1.5">时间</th><th class="text-left py-1.5">工具</th><th class="text-left py-1.5">状态</th><th class="text-right py-1.5">总耗时(ms)</th><th class="text-right py-1.5">明细</th></tr></thead>
+          <tbody id="search-perf-slow"></tbody>
+        </table></div>
+      </article>
+    </section>
     <h3 class="text-base font-semibold mt-6 mb-3">最近工具调用 <span class="text-xs font-normal text-[var(--ml-ink-3)]">（每 ${TAIL_REFRESH_MS / 1000}s 自动刷新）</span></h3>
     <div class="bg-[var(--ml-card)] border border-[var(--ml-line)] rounded-lg overflow-x-auto">
       <table class="w-full text-[13px] border-collapse">
@@ -54,9 +88,15 @@ export async function render(root) {
         b.classList.toggle("text-[var(--ml-ink-2)]", !on);
       });
       loadSeries(root);
+      loadSearchPerformance(root);
     })
   );
-  await Promise.all([loadSnapshot(root), loadSeries(root), loadTail(root)]);
+  await Promise.all([
+    loadSnapshot(root),
+    loadSeries(root),
+    loadTail(root),
+    loadSearchPerformance(root),
+  ]);
   state.timer = setInterval(() => loadTail(root), TAIL_REFRESH_MS);
   renderIcons();
   return () => cleanup();
@@ -137,6 +177,93 @@ async function loadSeries(root) {
     "p95": data.series.gw_tool_p95_ms || [],
     "p99": data.series.gw_tool_p99_ms || [],
   }, "ms");
+  renderIcons();
+}
+
+function fmtPerfMs(value) {
+  return value === null || value === undefined ? "—" : Number(value).toFixed(2);
+}
+
+function fmtPerfDelta(current, previous) {
+  if (current === null || current === undefined || previous === null || previous === undefined) return "—";
+  const delta = Number(current) - Number(previous);
+  return `${delta > 0 ? "+" : ""}${delta.toFixed(2)} ms`;
+}
+
+async function loadSearchPerformance(root) {
+  const note = root.querySelector("#search-perf-note");
+  let data;
+  try {
+    data = await api(`/api/monitor/search-performance?window=${state.window}`);
+  } catch (err) {
+    note.textContent = `检索性能加载失败：${String(err.message || err)}`;
+    root.querySelector("#search-perf-cards").innerHTML = `<p class="text-sm text-[var(--ml-state-error)] col-span-full">无法读取审计性能数据</p>`;
+    return;
+  }
+
+  const current = data.current;
+  const previous = data.previous;
+  const overall = current.overall;
+  const neutral = "bg-[var(--ml-surface-2)] text-[var(--ml-ink-2)]";
+  const warn = "bg-[var(--ml-state-warning)]/10 text-[var(--ml-state-warning)]";
+  const error = "bg-[var(--ml-state-error)]/10 text-[var(--ml-state-error)]";
+  const cards = [
+    ["activity", "检索调用", overall.sample_count, neutral, "当前窗口"],
+    ["timer", "总耗时 p95", fmtPerfMs(overall.p95_ms), neutral, "ms"],
+    ["circle-x", "错误调用", overall.error_count, overall.error_count > 0 ? error : neutral, "当前窗口"],
+    ["triangle-alert", "降级调用", overall.degraded_count, overall.degraded_count > 0 ? warn : neutral, "当前窗口"],
+    ["chart-no-axes-column-increasing", "p95 环比", fmtPerfDelta(overall.p95_ms, previous.overall.p95_ms), neutral, "对比前一等长窗口"],
+  ];
+  root.querySelector("#search-perf-cards").innerHTML = cards.map(([icon, label, value, cls, badge]) => `
+    <article class="${CARD_CLASS}">
+      <div class="flex items-center gap-2 mb-3"><i data-lucide="${icon}" class="w-4 h-4 text-[var(--ml-brand)]"></i><span class="text-xs text-[var(--ml-ink-2)]">${label}</span></div>
+      <div class="flex items-end justify-between"><span class="text-2xl font-semibold tabular-nums">${esc(String(value))}</span><span class="${BADGE} ${cls}">${esc(badge)}</span></div>
+    </article>`).join("");
+  note.textContent = `${current.start.replace("T", " ").slice(0, 16)} 起 · ${overall.sample_count} 次检索 · 审计窗口`;
+
+  const series = current.series || [];
+  lineChart(root.querySelector("#search-perf-chart"), {
+    "p50": series.map((point) => [point.bucket_start, point.p50_ms]),
+    "p95": series.map((point) => [point.bucket_start, point.p95_ms]),
+  }, "ms");
+
+  const toolRows = Object.entries(current.by_tool || {});
+  root.querySelector("#search-perf-tools").innerHTML = toolRows.length ? toolRows.map(([tool, stats]) => `
+    <tr class="border-t border-[var(--ml-line-subtle)]"><td class="py-1.5">${esc(tool)}</td><td class="py-1.5 text-right">${stats.sample_count}</td><td class="py-1.5 text-right">${fmtPerfMs(stats.p50_ms)}</td><td class="py-1.5 text-right">${fmtPerfMs(stats.p95_ms)}</td><td class="py-1.5 text-right">${fmtPerfMs(stats.p99_ms)}</td></tr>`).join("")
+    : `<tr><td colspan="5" class="py-5 text-center text-[var(--ml-ink-2)]">当前窗口无检索调用</td></tr>`;
+
+  root.querySelector("#search-perf-phases").innerHTML = Object.entries(current.phases || {}).map(([phase, stats]) => `
+    <tr class="border-t border-[var(--ml-line-subtle)]"><td class="py-1.5 font-mono text-xs">${esc(phase)}</td><td class="py-1.5 text-right">${stats.sample_count}</td><td class="py-1.5 text-right">${fmtPerfMs(stats.p50_ms)}</td><td class="py-1.5 text-right">${fmtPerfMs(stats.p95_ms)}</td></tr>`).join("");
+
+  const slow = data.slow_calls || [];
+  root.querySelector("#search-perf-slow").innerHTML = slow.length ? slow.map((call, index) => {
+    const detail = {
+      request_id: call.request_id,
+      actor: call.actor,
+      search_timing_ms: call.search_timing_ms,
+      candidates_total: call.candidates_total,
+      returned: call.returned,
+      degraded: call.degraded,
+      rerank_status: call.rerank_status,
+    };
+    const status = call.result_status === "error" ? "error" : (call.degraded ? "degraded" : "success");
+    return `<tr class="border-t border-[var(--ml-line-subtle)]">
+      <td class="py-1.5 font-mono text-xs">${esc(call.created_at.replace("T", " ").replace(/\..*$/, ""))}</td>
+      <td class="py-1.5">${esc(call.tool_name || "")}</td>
+      <td class="py-1.5">${esc(status)}</td>
+      <td class="py-1.5 text-right font-mono">${fmtPerfMs(call.duration_ms)}</td>
+      <td class="py-1.5 text-right"><button class="search-slow-toggle text-[var(--ml-brand)]" data-index="${index}">展开</button></td>
+    </tr>
+    <tr id="search-slow-detail-${index}" class="hidden border-t border-[var(--ml-line-subtle)]"><td colspan="5" class="py-2"><pre class="whitespace-pre-wrap break-words text-xs text-[var(--ml-ink-2)]">${esc(JSON.stringify(detail, null, 2))}</pre></td></tr>`;
+  }).join("") : `<tr><td colspan="5" class="py-5 text-center text-[var(--ml-ink-2)]">当前窗口无检索调用</td></tr>`;
+
+  root.querySelectorAll(".search-slow-toggle").forEach((button) => {
+    button.addEventListener("click", () => {
+      const detail = root.querySelector(`#search-slow-detail-${button.dataset.index}`);
+      detail.classList.toggle("hidden");
+      button.textContent = detail.classList.contains("hidden") ? "展开" : "收起";
+    });
+  });
   renderIcons();
 }
 

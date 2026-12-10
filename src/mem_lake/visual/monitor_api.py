@@ -23,6 +23,7 @@ from mem_lake.visual.monitor import (
     collect_gateway_metrics,
     extract_series,
 )
+from mem_lake.visual.search_performance import get_search_performance
 
 TAIL_DEFAULT_LIMIT = 50
 TAIL_MAX_LIMIT = 200
@@ -91,3 +92,15 @@ async def monitor_tail(request: Request) -> JSONResponse:
         rows = await query_audit_logs(session, action="tool_call", limit=limit)
     # query_audit_logs 返回类型含泛型列表，此处收敛为 list 以满足 mypy strict
     return JSONResponse({"calls": [_tail_payload(r) for r in cast(list[Any], rows)]})
+
+
+async def monitor_search_performance(request: Request) -> JSONResponse:
+    """检索性能窗口统计；数据库异常向上抛，不能伪装成正常空数据。"""
+    if session_user(request) is None:
+        return JSONResponse({"error": "未认证"}, status_code=401)
+    window = request.query_params.get("window", "1h")
+    if window not in WINDOW_SECONDS:
+        return JSONResponse({"error": "非法 window，合法值: 1h/6h/24h"}, status_code=400)
+    async with readonly_session() as session:
+        payload = await get_search_performance(session, window=window)
+    return JSONResponse(payload)

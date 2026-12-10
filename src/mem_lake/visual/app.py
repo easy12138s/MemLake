@@ -15,7 +15,12 @@ from mem_lake.config import Settings, get_settings
 from mem_lake.visual.api import graph, graph_tree, keys, login, logout, me, node_detail, overview, systems
 from mem_lake.visual.auth import LoginGuard
 from mem_lake.visual.monitor import MetricsSampler
-from mem_lake.visual.monitor_api import monitor_series, monitor_snapshot, monitor_tail
+from mem_lake.visual.monitor_api import (
+    monitor_search_performance,
+    monitor_series,
+    monitor_snapshot,
+    monitor_tail,
+)
 
 _STATIC_DIR = Path(__file__).parent / "static"
 
@@ -63,6 +68,11 @@ def create_visual_app(settings: Settings | None = None) -> Starlette:
             Route("/api/monitor/snapshot", monitor_snapshot, methods=["GET"]),
             Route("/api/monitor/series", monitor_series, methods=["GET"]),
             Route("/api/monitor/tail", monitor_tail, methods=["GET"]),
+            Route(
+                "/api/monitor/search-performance",
+                monitor_search_performance,
+                methods=["GET"],
+            ),
             Mount("/static", StaticFiles(directory=_STATIC_DIR), name="static"),
         ],
         lifespan=_lifespan,

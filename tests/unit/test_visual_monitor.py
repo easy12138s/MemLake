@@ -246,7 +246,12 @@ async def _login(client: httpx.AsyncClient) -> None:
 
 async def test_monitor_endpoints_require_session():
     async with make_client() as client:
-        for path in ("/api/monitor/snapshot", "/api/monitor/series", "/api/monitor/tail"):
+        for path in (
+            "/api/monitor/snapshot",
+            "/api/monitor/series",
+            "/api/monitor/tail",
+            "/api/monitor/search-performance",
+        ):
             r = await client.get(path)
             assert r.status_code == 401, path
 
@@ -371,6 +376,62 @@ async def test_tail_endpoint(monkeypatch):
         for ok in ("1", "200"):
             r = await client.get(f"/api/monitor/tail?limit={ok}")
             assert r.status_code == 200, ok
+
+
+async def test_search_performance_endpoint_auth_validation_and_payload(monkeypatch):
+    """新端点复用会话保护、窗口白名单和只读查询；空数据按原值返回。"""
+    payload = {
+        "window": "1h",
+        "current": {
+            "start": "2030-01-01T23:00:00",
+            "end": "2030-01-02T00:00:00",
+            "overall": {"sample_count": 0, "p95_ms": None},
+        },
+        "previous": {"overall": {"sample_count": 0, "p95_ms": None}},
+        "slow_calls": [],
+    }
+    calls = []
+
+    async def fake_query(session, *, window, now=None, slow_limit=20):
+        calls.append((session, window, now, slow_limit))
+        return {**payload, "window": window}
+
+    monkeypatch.setattr(monitor_api, "get_search_performance", fake_query, raising=False)
+    monkeypatch.setattr(monitor_api, "readonly_session", lambda: _FakeSessionCtx())
+
+    async with make_client() as client:
+        # make_client 未登录时也应为 401，而非路由 404。
+        assert (await client.get("/api/monitor/search-performance")).status_code == 401
+        await _login(client)
+        assert (await client.get("/api/monitor/search-performance?window=2h")).status_code == 400
+        for window in ("1h", "6h", "24h"):
+            response = await client.get(f"/api/monitor/search-performance?window={window}")
+            assert response.status_code == 200
+            assert response.json()["window"] == window
+            assert response.json()["current"]["overall"]["sample_count"] == 0
+            assert response.json()["current"]["overall"]["p95_ms"] is None
+            assert response.json()["slow_calls"] == []
+
+    assert [call[1:] for call in calls] == [
+        ("1h", None, 20),
+        ("6h", None, 20),
+        ("24h", None, 20),
+    ]
+
+
+async def test_search_performance_endpoint_does_not_hide_database_error(monkeypatch):
+    """数据库异常不得被改写成 sample_count=0 的正常报告。"""
+
+    async def fail_query(*_args, **_kwargs):
+        raise RuntimeError("synthetic database failure")
+
+    monkeypatch.setattr(monitor_api, "get_search_performance", fail_query, raising=False)
+    monkeypatch.setattr(monitor_api, "readonly_session", lambda: _FakeSessionCtx())
+
+    async with make_client() as client:
+        await _login(client)
+        with pytest.raises(RuntimeError, match="synthetic database failure"):
+            await client.get("/api/monitor/search-performance")
 
 
 # ============================== lifespan ==============================
