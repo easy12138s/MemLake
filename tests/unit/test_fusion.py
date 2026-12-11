@@ -70,6 +70,22 @@ def test_apply_vector_scores_marks_score_kind():
     assert by_id[b].score_kind == "fulltext"
 
 
+def test_min_score_threshold_is_inclusive():
+    """纯向量得分恰好等于阈值时也必须保留，防止 >= 退化为 >。"""
+    from dataclasses import replace
+
+    from mem_lake.search.fusion import _apply_min_score
+
+    low, equal, high = (
+        replace(_make(uuid.uuid4(), score), score_kind="vector")
+        for score in (0.49, 0.50, 0.51)
+    )
+
+    kept = _apply_min_score([low, equal, high], [], min_score=0.5)
+
+    assert [result.score for result in kept] == [0.50, 0.51]
+
+
 async def test_hybrid_search_filters_before_rerank_and_backfills_top_n(monkeypatch):
     """低分纯向量被过滤后，后续高分候选必须补位；全文命中继续豁免。"""
     from unittest.mock import AsyncMock
