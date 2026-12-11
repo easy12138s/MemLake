@@ -19,6 +19,8 @@
 # 恢复见 restore.sh。
 
 set -euo pipefail
+# 备份含知识内容与 Key 哈希：默认仅属主可读。
+umask 077
 
 # ========== 配置 ==========
 

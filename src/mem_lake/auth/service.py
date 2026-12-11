@@ -18,7 +18,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import bindparam, select, text, update
+from sqlalchemy import DateTime, String, bindparam, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -33,6 +33,7 @@ from mem_lake.auth.models import (
     verify_access_key,
 )
 from mem_lake.auth.rbac import validate_role
+from mem_lake.errors import UserInputError
 
 
 class AccessKeyNotFoundError(Exception):
@@ -56,18 +57,16 @@ async def get_access_key_by_id(
     return result.scalar_one_or_none()
 
 
-def _norm_scope(value: Any) -> dict[str, list[Any]]:
-    """把 access_key.project_scope 归一化为两级字典 {systems,projects}。
-
-    仅接受 dict（取 systems/projects）；非 dict 抛 ValueError。
-    """
+def _norm_scope(value: Any) -> dict[str, Any]:
+    """归一化 scope；旧 Key 缺省 read_only=false，其他层级保持不变。"""
     if not isinstance(value, dict):
-        raise ValueError(
+        raise UserInputError(
             f"project_scope 必须是 {{systems,projects}} 字典，实际类型: {type(value).__name__}"
         )
     return {
         "systems": list(value.get("systems") or []),
         "projects": list(value.get("projects") or []),
+        "read_only": bool(value.get("read_only", False)),
     }
 
 
@@ -116,6 +115,8 @@ async def create_access_key(
     project_scope: dict[str, Any],
     created_by: str = "system",
     lax_mode: bool = False,
+    name: str | None = None,
+    owner: str | None = None,
 ) -> tuple[uuid.UUID, str]:
     """创建 Access Key。
 
@@ -130,13 +131,18 @@ async def create_access_key(
 
     project_scope：两级访问范围 {systems:[...], projects:[...]}（system：PM 需求层；project：资产层）。
     lax_mode：宽松模式标记（false=严格需审批，true=免审批直接入库）。
+    name/owner：可读名称/用途标签与使用人（可选，C1/ISSUE-18；NULL=未登记）。
 
     不 commit。
     """
     if not validate_role(role):
-        raise ValueError(f"非法角色: {role}")
+        raise UserInputError(f"非法角色: {role}")
 
     scope = _norm_scope(project_scope)
+    stored_scope = dict(scope)
+    if not stored_scope["read_only"]:
+        # 默认 false 不落库，保持既有 Key/旧客户端的 scope 结构；读取时由 _norm_scope 补默认值。
+        stored_scope.pop("read_only")
     key_id, plaintext = generate_access_key()
     key_hash = hash_access_key(plaintext)
 
@@ -144,7 +150,9 @@ async def create_access_key(
         id=key_id,
         key_hash=key_hash,
         role=role,
-        project_scope=scope,
+        name=name,
+        owner=owner,
+        project_scope=stored_scope,
         status="active",
         lax_mode=lax_mode,
     )
@@ -159,9 +167,12 @@ async def create_access_key(
         target_id=key_id,
         detail={
             "role": role,
+            "name": name,
+            "owner": owner,
             "system_count": len(scope["systems"]),
             "project_count": len(scope["projects"]),
             "lax_mode": lax_mode,
+            "read_only": scope["read_only"],
         },
     )
 
@@ -186,7 +197,6 @@ async def revoke_access_key(
         raise AccessKeyNotFoundError(f"Access Key 不存在: {key_id}")
 
     if access_key.status == "revoked":
-        # 幂等：已吊销直接返回
         return
 
     await session.execute(
@@ -211,6 +221,8 @@ async def list_access_keys(
     role: str | None = None,
     status: str | None = None,
     lax_mode: bool | None = None,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> list[AccessKey]:
     """按条件列出 Access Key（不含 key_hash，避免泄漏）。
 
@@ -218,6 +230,7 @@ async def list_access_keys(
     - role=None：不过滤角色
     - status=None：返回所有状态（active + revoked）
     - lax_mode=None：不过滤审核模式；True/False 时按宽松/严格过滤
+    - limit=None：全量返回；传入则分页（可视化用户页分页用）
     - 返回的 AccessKey 对象的 key_hash 字段为 None（通过 defer 排除）
 
     不 commit。
@@ -231,8 +244,54 @@ async def list_access_keys(
         stmt = stmt.where(AccessKey.lax_mode == lax_mode)
 
     stmt = stmt.order_by(AccessKey.created_at.desc())
+    if limit is not None:
+        stmt = stmt.limit(limit).offset(offset)
     result = await session.execute(stmt)
     return list(result.scalars().all())
+
+
+async def get_access_key_summary(
+    session: AsyncSession,
+    *,
+    role: str | None = None,
+    status: str | None = None,
+    active_since: datetime,
+) -> dict[str, int]:
+    """满足 role/status 筛选的 Access Key 汇总 {total, active, revoked, active_24h}。
+
+    - total 同时作为分页总数（与 list_access_keys 同过滤口径）
+    - active_24h 统计近 24h 内有 tool_call 审计记录的 Key 数
+      （audit_log.actor 与 access_key.id 的字符串形式对应）
+    - active_since 为 naive UTC 时间（对齐 audit_log.created_at 无时区列）
+
+    不 commit。
+    """
+    result = await session.execute(
+        text(
+            """
+            SELECT
+                count(*) AS total,
+                count(*) FILTER (WHERE status = 'active') AS active,
+                count(*) FILTER (WHERE status = 'revoked') AS revoked,
+                count(*) FILTER (WHERE EXISTS (
+                    SELECT 1 FROM audit_log a
+                    WHERE a.action = 'tool_call'
+                      AND a.actor = access_key.id::text
+                      AND a.created_at >= :active_since
+                )) AS active_24h
+            FROM access_key
+            WHERE (:role IS NULL OR role = :role)
+              AND (:status IS NULL OR status = :status)
+            """
+        ).bindparams(
+            # 显式类型：None 值下 psycopg 需据此推断参数类型，避免 AmbiguousParameter
+            bindparam("role", role, type_=String()),
+            bindparam("status", status, type_=String()),
+            bindparam("active_since", active_since, type_=DateTime()),
+        )
+    )
+    row = result.mappings().one()
+    return {key: int(value) for key, value in dict(row).items()}
 
 
 async def _fetch_access_keys(
@@ -240,9 +299,12 @@ async def _fetch_access_keys(
 ) -> list[AccessKey]:
     """按 id 列表重新查回 Access Key（key_hash 已 defer），按创建时间倒序。
 
-    FIX-18：三个 update 函数（scope/systems/mode）更新后的重查块逐字复制，
-    收敛为本共享 helper，确保重查逻辑单一实现。
+    三个 update 函数（scope/systems/mode）更新后重查的共享 helper，
+    确保重查逻辑单一实现。
     """
+    # 前面的 text UPDATE 不会自动使 identity map 中的旧对象过期；
+    # 先 expire_all，确保返回的是最新 project_scope（否则回执可能是旧值）。
+    session.expire_all()
     result = await session.execute(
         select(AccessKey)
         .options(defer(AccessKey.key_hash))
@@ -293,7 +355,7 @@ async def update_access_key_scope(
         )
     )
 
-    # 重新查回（defer key_hash）用于出参，确保返回最新 project_scope（FIX-18 共享 helper）
+    # 重新查回（defer key_hash）用于出参，确保返回最新 project_scope
     updated = await _fetch_access_keys(session, target_ids)
 
     await write_audit_log(
@@ -355,7 +417,7 @@ async def update_access_key_systems(
         )
     )
 
-    # 重新查回（FIX-18 共享 helper）
+    # 重新查回（defer key_hash）用于出参
     updated = await _fetch_access_keys(session, target_ids)
 
     await write_audit_log(
@@ -374,38 +436,111 @@ async def update_access_key_systems(
     return updated
 
 
+async def remove_access_key_systems(
+    session: AsyncSession,
+    *,
+    system_ids: list[uuid.UUID],
+    key_ids: list[uuid.UUID] | None = None,
+    role_filter: str | None = None,
+    grant_all: bool = False,
+    actor: str = "system",
+) -> list[AccessKey]:
+    """从目标 Key 的 scope.systems 中移除指定 system（保留 projects 层）。
+
+    与 update_access_key_systems（只增不减）互补，供最小权限回收使用。
+    不 commit。
+    """
+    target_ids = await _resolve_scope_targets(
+        session, key_ids, role_filter, grant_all
+    )
+    if not target_ids or not system_ids:
+        return []
+
+    systems_json = json.dumps([str(sid) for sid in system_ids])
+    await session.execute(
+        text(
+            "UPDATE access_key SET project_scope = "
+            "jsonb_set(COALESCE(project_scope,'{}')::jsonb, '{systems}', "
+            "(SELECT COALESCE(jsonb_agg(s ORDER BY s), '[]'::jsonb) "
+            " FROM ( "
+            "   SELECT DISTINCT t.value::text AS s "
+            "   FROM jsonb_array_elements_text("
+            "     COALESCE(project_scope->'systems','[]'::jsonb)) t "
+            "   WHERE t.value::text NOT IN ("
+            "     SELECT jsonb_array_elements_text(CAST(:sj AS jsonb))) "
+            " ) kept "
+            ")::jsonb) "
+            "WHERE id IN :ids"
+        ).bindparams(
+            bindparam("sj", systems_json),
+            bindparam("ids", target_ids, expanding=True),
+        )
+    )
+
+    updated = await _fetch_access_keys(session, target_ids)
+    await write_audit_log(
+        session,
+        actor=actor,
+        action="update_system_scope",
+        target_type="access_key",
+        detail={
+            "target_count": len(updated),
+            "key_ids": [str(i) for i in target_ids],
+            "role_filter": role_filter,
+            "grant_all": grant_all,
+            "removed_systems": systems_json,
+        },
+    )
+    return updated
+
+
 async def update_access_key_mode(
     session: AsyncSession,
     *,
-    lax_mode: bool,
+    lax_mode: bool | None = None,
+    read_only: bool | None = None,
     key_ids: list[uuid.UUID] | None = None,
     role_filter: str | None = None,
     grant_all_projects: bool = False,
     actor: str = "system",
 ) -> list[AccessKey]:
-    """更新 Access Key 的审核模式（lax_mode）。
+    """更新审核模式与只读工具面；至少修改一项，其他 scope 层级保持不变。"""
+    if lax_mode is None and read_only is None:
+        raise UserInputError("lax_mode 与 read_only 至少提供一个")
 
-    定位目标 Key 复用 update_access_key_scope 的三选一逻辑
-    （优先级 key_ids > role_filter > grant_all_projects）。仅改 lax_mode，
-    不动 role/hash/status/project_scope。
-
-    返回受影响、且重新查回的 AccessKey 列表（key_hash 已 defer）。
-
-    不 commit。
-    """
     target_ids = await _resolve_scope_targets(
         session, key_ids, role_filter, grant_all_projects
     )
     if not target_ids:
         return []
 
-    await session.execute(
-        update(AccessKey)
-        .where(AccessKey.id.in_(target_ids))
-        .values(lax_mode=lax_mode)
-    )
+    if read_only:
+        roles = await session.execute(
+            select(AccessKey.role).where(AccessKey.id.in_(target_ids))
+        )
+        if "admin" in set(roles.scalars().all()):
+            raise UserInputError("admin Key 不支持 read_only，避免锁死治理入口")
 
-    # 重新查回（FIX-18 共享 helper）
+    if lax_mode is not None:
+        await session.execute(
+            update(AccessKey)
+            .where(AccessKey.id.in_(target_ids))
+            .values(lax_mode=lax_mode)
+        )
+    if read_only is not None:
+        read_only_json = json.dumps(read_only)
+        await session.execute(
+            text(
+                "UPDATE access_key SET project_scope = "
+                "jsonb_set(COALESCE(project_scope,'{}')::jsonb, '{read_only}', "
+                "CAST(:ro AS jsonb)) WHERE id IN :ids"
+            ).bindparams(
+                bindparam("ro", read_only_json),
+                bindparam("ids", target_ids, expanding=True),
+            )
+        )
+
+    # 重新查回（defer key_hash）用于出参
     updated = await _fetch_access_keys(session, target_ids)
 
     await write_audit_log(
@@ -419,6 +554,7 @@ async def update_access_key_mode(
             "role_filter": role_filter,
             "grant_all_projects": grant_all_projects,
             "lax_mode": lax_mode,
+            "read_only": read_only,
         },
     )
     return updated
@@ -477,7 +613,6 @@ async def _resolve_scope_targets(
     if key_ids:
         return [uuid.UUID(str(k)) for k in key_ids]
     if role_filter is None and not grant_all_projects:
-        # 未指定任何定位方式：视为非法入参，返回空（调用方据此返回 []）
         return []
     stmt = select(AccessKey.id)
     if role_filter is not None:
@@ -485,3 +620,15 @@ async def _resolve_scope_targets(
     # grant_all_projects=True 且不带 role_filter：不加 role 过滤 → 全部 Key
     result = await session.execute(stmt)
     return list(result.scalars().all())
+
+
+async def get_access_key_stats(session: AsyncSession) -> dict[str, dict[str, int]]:
+    """Access Key 按 role+status 分组计数（可视化总览用，只读）。"""
+    result = await session.execute(
+        select(AccessKey.role, AccessKey.status, func.count())
+        .group_by(AccessKey.role, AccessKey.status)
+    )
+    stats: dict[str, dict[str, int]] = {}
+    for role, status, cnt in result.all():
+        stats.setdefault(role, {})[status] = int(cnt)
+    return stats

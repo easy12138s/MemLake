@@ -17,7 +17,7 @@ import logging
 import re
 import uuid
 from functools import lru_cache
-from typing import Any, cast
+from typing import Any, Iterable, Iterator, cast
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,9 +40,14 @@ _AGE_TYPE_SUFFIX_RE = re.compile(r"::(vertex|edge|path)\b")
 # 用于动态构建 SET 子句时防止 Cypher 注入（属性键拼入 Cypher 语法部分）
 _EDGE_PROP_KEY_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
-# 边属性键保留字（FIX-16）：与 _exec_cypher 的 params 命名空间冲突的键，
+# 边属性键保留字：与 _exec_cypher 的 params 命名空间冲突的键，
 # 允许覆盖会静默替换端点参数（from_id/to_id），必须拒绝。
 _RESERVED_EDGE_PROP_KEYS = frozenset({"from_id", "to_id"})
+
+# 变长遍历的结果行上限：防止稠密图+深度 5 组合爆炸（截断由调用方按需提示）。
+MAX_NEIGHBOR_ROWS = 1000
+# 单条 AGE Cypher 的事务级超时（毫秒）；不影响普通 SQL。
+GRAPH_STATEMENT_TIMEOUT_MS = 60_000
 
 logger = logging.getLogger("mem_lake.knowledge.age_store")
 
@@ -60,7 +65,7 @@ class AGEGraphStore(GraphStore):
     async def _ensure_age_session(self, session: AsyncSession) -> None:
         """确保会话已加载 AGE 扩展并设置事务级 search_path（幂等）。
 
-        FIX-19：cypher() 函数与裸 agtype 类型依赖 search_path 含 ag_catalog
+        cypher() 函数与裸 agtype 类型依赖 search_path 含 ag_catalog
         （AGE 对 PREPARE 参数化路径的硬依赖，全限定 `ag_catalog.cypher` 对
         无参数路径可行但参数化路径的 $1 类型匹配失败）。采用 `SET LOCAL`：
         仅在当前事务内生效，事务结束（commit/rollback）自动恢复原 search_path，
@@ -88,6 +93,10 @@ class AGEGraphStore(GraphStore):
         - EXECUTE 的 agtype map 用随机 dollar-quote 标签包裹，避免内容碰撞
         """
         await self._ensure_age_session(session)
+        # 图查询事务级超时：避免畸形/高连接度遍历长期占用连接。
+        await session.execute(
+            text(f"SET LOCAL statement_timeout = {GRAPH_STATEMENT_TIMEOUT_MS}")
+        )
         dollar_cypher = f"$age$ {cypher_stmt} $age$"
         # graph_name 从 config 读取（非用户输入），安全嵌入为字面量
         graph_literal = f"'{self._graph_name}'"
@@ -151,10 +160,38 @@ class AGEGraphStore(GraphStore):
             # json.loads 返回类型被 mypy 视为 Any，cast 收敛为声明的联合返回类型
             return cast(dict[str, Any] | list[Any], json.loads(s))
         except (json.JSONDecodeError, ValueError):
-            # FIX-14：解析失败留痕（原始值前 200 字符），避免静默丢数据无日志可查；
+            # 解析失败留痕（原始值前 200 字符），避免静默丢数据无日志可查；
             # 返回 None 的优雅降级保留（调用方判空）。
             logger.warning("agtype 解析失败，返回 None：%.200s", s)
             return None
+
+    async def _exec_node_cypher(
+        self, session: AsyncSession, node_id: uuid.UUID, cypher: str
+    ) -> list[Any]:
+        """以 $node_id 参数执行 Cypher（neighbors 系列共用）。"""
+        return await self._exec_cypher(session, cypher, {"node_id": str(node_id)})
+
+    def _parse_node_rows(self, rows: Iterable[Any]) -> list[dict[str, Any]]:
+        """agtype 行解析为节点 dict 列表（None 剔除）。"""
+        return [
+            cast(dict[str, Any], p)
+            for p in (self._parse_agtype(r) for r in rows)
+            if p is not None
+        ]
+
+    def _iter_path_results(
+        self, rows: Iterable[Any]
+    ) -> Iterator[tuple[dict[str, Any], list[Any]]]:
+        """路径行（{node, edges}）解析生成器：yield (node, edges)，跳过非法行。"""
+        for row in rows:
+            parsed = self._parse_agtype(row)
+            if not isinstance(parsed, dict):
+                continue
+            node = parsed.get("node")
+            edges = parsed.get("edges") or []
+            if not isinstance(node, dict):
+                continue
+            yield node, edges
 
     async def add_node(
         self,
@@ -169,7 +206,7 @@ class AGEGraphStore(GraphStore):
         携带 id/project_id/title/system_id 用于图查询过滤与展示。label 校验用
         validate_node_type（仅校验类型，不校验必填字段，因图节点不存完整属性）。
         system_id 缺失时写 ""（与 project_id 口径一致），保证图侧可按 system
-        维度直接分组/过滤（ENH-01 图能力规划前置）。
+        维度直接分组/过滤。
         """
         validate_node_type(label)
         cypher = (
@@ -208,7 +245,7 @@ class AGEGraphStore(GraphStore):
         # 校验属性键安全性（拼入 Cypher 语法部分，非参数值）
         for key in properties:
             if key in _RESERVED_EDGE_PROP_KEYS:
-                # FIX-16：保留字检查——from_id/to_id 已在 params 命名空间占用，
+                # 保留字检查——from_id/to_id 已在 params 命名空间占用，
                 # 允许覆盖会静默替换端点参数，抛 ValueError 拒绝。
                 raise ValueError(
                     f"非法边属性键: {key}，from_id/to_id 为保留字（防参数覆盖）"
@@ -261,6 +298,24 @@ class AGEGraphStore(GraphStore):
         params = {"node_id": str(node_id), "title": str(title)}
         await self._exec_cypher(session, cypher, params)
 
+    async def sync_node_project_id(
+        self,
+        session: AsyncSession,
+        node_id: uuid.UUID,
+        project_id: uuid.UUID | None,
+    ) -> None:
+        """按 id 幂等更新图节点的 project_id（None=REMOVE 属性，回悬浮态）。
+
+        与 sync_node_title 同款参数化路径；节点不存在时静默无操作。
+        """
+        if project_id is None:
+            cypher = "MATCH (n {id: $node_id}) REMOVE n.project_id RETURN n"
+            params = {"node_id": str(node_id)}
+        else:
+            cypher = "MATCH (n {id: $node_id}) SET n.project_id = $pid RETURN n"
+            params = {"node_id": str(node_id), "pid": str(project_id)}
+        await self._exec_cypher(session, cypher, params)
+
     async def neighbors(
         self,
         session: AsyncSession,
@@ -291,7 +346,7 @@ class AGEGraphStore(GraphStore):
         - edge_type 已由 validate_edge_type 白名单校验（12 种合法类型），
           安全拼入 Cypher 字符串字面量（非用户输入）
         """
-        # FIX-15 纵深防御：depth 上界 clamp（稠密图无向变长遍历组合增长，所有分支生效）
+        # depth 上界 clamp（稠密图无向变长遍历组合增长，所有分支生效）
         depth = min(depth, MAX_TRAVERSAL_DEPTH)
         if edge_type is not None:
             validate_edge_type(edge_type)
@@ -300,39 +355,26 @@ class AGEGraphStore(GraphStore):
                 cypher = (
                     f"MATCH (n {{id: $node_id}})-[r]-(m) "
                     f"WHERE type(r) = '{edge_type}' "
-                    f"RETURN DISTINCT m"
+                    f"RETURN DISTINCT m LIMIT {MAX_NEIGHBOR_ROWS}"
                 )
-                params = {"node_id": str(node_id)}
-                rows = await self._exec_cypher(session, cypher, params)
-                # members 为 agtype 节点 dict，cast 收敛为声明的返回元素类型
-                return [
-                    cast(dict[str, Any], p)
-                    for p in (self._parse_agtype(r) for r in rows)
-                    if p is not None
-                ]
+                rows = await self._exec_node_cypher(session, node_id, cypher)
+                # members 为 agtype 节点 dict
+                return self._parse_node_rows(rows)
             else:
                 # depth>1：AGE v1.7.0 不支持 ALL() 谓词，取路径后在 Python 端过滤
                 cypher = (
                     f"MATCH (n {{id: $node_id}})-[r*1..{depth}]-(m) "
-                    f"RETURN {{node: m, edges: r}} AS result"
+                    f"RETURN {{node: m, edges: r}} AS result LIMIT {MAX_NEIGHBOR_ROWS}"
                 )
-                params = {"node_id": str(node_id)}
-                rows = await self._exec_cypher(session, cypher, params)
+                rows = await self._exec_node_cypher(session, node_id, cypher)
                 result: list[dict[str, Any]] = []
                 seen: set[str] = set()
-                for row in rows:
-                    parsed = self._parse_agtype(row)
-                    if not isinstance(parsed, dict):
-                        continue
-                    edges = parsed.get("edges") or []
+                for node, edges in self._iter_path_results(rows):
                     # 检查路径中所有边类型都匹配（边 dict 的 label 字段即边类型）
                     if not all(
                         isinstance(e, dict) and e.get("label") == edge_type
                         for e in edges
                     ):
-                        continue
-                    node = parsed.get("node")
-                    if not isinstance(node, dict):
                         continue
                     nid = node.get("properties", {}).get("id")
                     if nid and nid not in seen:
@@ -343,16 +385,11 @@ class AGEGraphStore(GraphStore):
         # 无 edge_type 过滤：变长模式直接返回
         cypher = (
             f"MATCH (n {{id: $node_id}})-[*1..{depth}]-(m) "
-            f"RETURN DISTINCT m"
+            f"RETURN DISTINCT m LIMIT {MAX_NEIGHBOR_ROWS}"
         )
-        params = {"node_id": str(node_id)}
-        rows = await self._exec_cypher(session, cypher, params)
-        # members 为 agtype 节点 dict，cast 收敛为声明的返回元素类型
-        return [
-            cast(dict[str, Any], p)
-            for p in (self._parse_agtype(r) for r in rows)
-            if p is not None
-        ]
+        rows = await self._exec_node_cypher(session, node_id, cypher)
+        # members 为 agtype 节点 dict
+        return self._parse_node_rows(rows)
 
     async def neighbors_with_context(
         self,
@@ -369,23 +406,15 @@ class AGEGraphStore(GraphStore):
         去重：同一目标节点若经多条路径到达，保留跳数最小者（并列取首次遇见）。
         图遍历为无向（-[r]-），direction 无第一语义，故本方法不返回方向。
         """
-        # FIX-15 纵深防御：depth clamp 下界 1 / 上界 MAX_TRAVERSAL_DEPTH
+        # depth clamp 下界 1 / 上界 MAX_TRAVERSAL_DEPTH
         depth = min(max(depth, 1), MAX_TRAVERSAL_DEPTH)
         cypher = (
             f"MATCH (n {{id: $node_id}})-[r*1..{depth}]-(m) "
-            f"RETURN {{node: m, edges: r}} AS result"
+            f"RETURN {{node: m, edges: r}} AS result LIMIT {MAX_NEIGHBOR_ROWS}"
         )
-        params = {"node_id": str(node_id)}
-        rows = await self._exec_cypher(session, cypher, params)
+        rows = await self._exec_node_cypher(session, node_id, cypher)
         seen: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            parsed = self._parse_agtype(row)
-            if not isinstance(parsed, dict):
-                continue
-            node = parsed.get("node")
-            edges = parsed.get("edges") or []
-            if not isinstance(node, dict):
-                continue
+        for node, edges in self._iter_path_results(rows):
             nid = node.get("properties", {}).get("id")
             if not nid:
                 continue
@@ -410,6 +439,67 @@ class AGEGraphStore(GraphStore):
                 "depth": hop,
             }
         return [v for v in seen.values()]
+
+    async def subgraph_edges(
+        self,
+        session: AsyncSession,
+        node_ids: list[uuid.UUID],
+    ) -> list[dict[str, Any]]:
+        """有界子图边查询：端点 id 列表经 PREPARE/agtype 参数绑定（IN $ids）。
+
+        尖刺验证（2026-10-06 真实库只读探针 + TestSubgraphEdges）：
+        - IN $ids 列表绑定可行（agtype map 内 JSON 数组），1000 元素
+          （VISUAL_GRAPH_MAX_NODES 服务端硬顶规模）实测通过
+        - properties(r) / type(r) 均可在 RETURN map 字面量内使用
+        - 空列表短路返回，不触 AGE
+        有向模式 (n)-[r]->(m) 保留 from/to 方向；集合外端点的边不返回。
+        """
+        if not node_ids:
+            return []
+        cypher = (
+            "MATCH (n)-[r]->(m) "
+            "WHERE n.id IN $ids AND m.id IN $ids "
+            "RETURN {source: n.id, target: m.id, edge_type: type(r), "
+            "properties: properties(r)} AS e"
+        )
+        rows = await self._exec_cypher(
+            session, cypher, {"ids": [str(i) for i in node_ids]}
+        )
+        edges: list[dict[str, Any]] = []
+        for row in rows:
+            parsed = self._parse_agtype(row)
+            if isinstance(parsed, dict) and parsed.get("source") and parsed.get("target"):
+                edges.append(parsed)
+        return edges
+
+    async def incident_edges(
+        self,
+        session: AsyncSession,
+        node_ids: list[uuid.UUID],
+    ) -> list[dict[str, Any]]:
+        """触及集合任一端点的边（一跳邻接查询，/api/graph/tree 数据源）。
+
+        与 subgraph_edges（两端均须在集合内）互补：树视图以需求集合为锚点
+        取一跳关联（需求-资产/需求-需求），资产端点不在集合内也须返回。
+        参数绑定与解析复用 subgraph_edges 的既有模式。
+        """
+        if not node_ids:
+            return []
+        cypher = (
+            "MATCH (n)-[r]->(m) "
+            "WHERE n.id IN $ids OR m.id IN $ids "
+            "RETURN {source: n.id, target: m.id, edge_type: type(r), "
+            "properties: properties(r)} AS e"
+        )
+        rows = await self._exec_cypher(
+            session, cypher, {"ids": [str(i) for i in node_ids]}
+        )
+        edges: list[dict[str, Any]] = []
+        for row in rows:
+            parsed = self._parse_agtype(row)
+            if isinstance(parsed, dict) and parsed.get("source") and parsed.get("target"):
+                edges.append(parsed)
+        return edges
 
 
 @lru_cache

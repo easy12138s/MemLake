@@ -16,7 +16,7 @@ PM 调研了半天需求，AI 帮忙梳理了 PRD、分析了影响范围、检�
 
 ```bash
 cp .env.example .env
-docker compose -f deploy/docker-compose.yml up -d --build
+docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
 ```
 
 三个容器：PostgreSQL（pgvector + Apache AGE + zhparser）、Embedding 服务（Qwen3-Embedding-0.6B）、Mem Lake 应用。MCP 网关在 `http://localhost:8000/mcp`。
@@ -34,10 +34,12 @@ MCP 客户端配置：
 }
 ```
 
-接入后 AI 自动获得 32 个工具，按角色分配权限：pm 负责需求发布与关系治理，dev 负责代码与方案提交、知识检索，admin 负责审批、密钥与项目画像。写操作走审批流，读操作直接返回。
-
-第一次用需要 admin 创建 Access Key 分配给团队成员。之后所有 Agent 交互自动走 Mem Lake，不需要额外操作。
+接入后 AI 只能看到当前 Key 的工具面（pm 18 / dev 11 / admin 32；read_only 为 8）：pm 负责需求发布与关系治理，dev 负责研发产物提交，admin 负责审批、授权、画像与查询，不代 PM/Dev 写入。PM/Dev 默认走审批；宽松模式仅无冲突时自动入库，项目画像由 admin 直写。
 
 ## 详细文档
 
-部署、配置、备份恢复与日常运维操作见 [DEPLOYMENT.md](DEPLOYMENT.md)。
+部署、首次接入、配置、备份恢复与日常运维见 [DEPLOYMENT.md](DEPLOYMENT.md)；Agent 工具与工作流程见 [工具手册](docs/wiki/03-工具手册.md)。
+
+## 友情链接
+
+- [dsh-memlake-panel](https://github.com/easy12138s/dsh-memlake-panel)：MemLake 的 DeepSeek Harness 工作台插件。

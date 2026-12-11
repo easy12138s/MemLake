@@ -1,8 +1,8 @@
 """SQLAlchemy ORM 模型：knowledge_node 表。
 
 对齐 PDD 4.2 节点主表 Schema。节点统一存储于 knowledge_node 表，通过 type 字段区分实体类型，
-properties JSONB 存储类型特有属性。向量检索走 node_embedding 表的 facet 多向量（FIX-08 后
-knowledge_node.content_vector 列废弃），content_tsv 支撑全文检索。
+properties JSONB 存储类型特有属性。向量检索走 node_embedding 表的 facet 多向量
+（knowledge_node.content_vector 列已废弃），content_tsv 支撑全文检索。
 node_embedding 的 HNSW 向量索引通过 pgvector-python 官方方案放入 __table_args__，随 create_all 创建
 （opclass 为 vector_ip_ops，配 1024 维归一化向量；参数 m=32、ef_construction=400）。
 content_tsv 使用 PostgreSQL 内置 TSVECTOR 类型（GIN 索引默认 tsvector_ops opclass）。
@@ -102,8 +102,7 @@ class KnowledgeNode(Base):
     )
     title: Mapped[str] = mapped_column(Text, comment="节点标题")
     content: Mapped[str] = mapped_column(Text, comment="节点正文内容")
-    # FIX-08：content_vector 列废弃（检索主路径走 node_embedding 多向量），
-    # 由 0003_drop_content_vector 迁移 DROP。此处不再定义。
+    # content_vector 列已废弃（0003_drop_content_vector 迁移 DROP），此处不定义。
     content_tsv: Mapped[Any] = mapped_column(
         TSVECTOR(), nullable=True, comment="全文检索向量（触发器自动维护）"
     )
@@ -148,15 +147,25 @@ class KnowledgeNode(Base):
         Index("idx_node_project_tags", "tags", postgresql_using="gin"),
         Index("idx_node_tsv", "content_tsv", postgresql_using="gin"),
         Index("idx_node_requirement_key", "requirement_key"),
+        Index(
+            "idx_node_code_name",
+            text("(properties->>'name')"),
+            postgresql_where=text("type = 'CodeSnippet'"),
+        ),
+        Index(
+            "idx_node_code_path",
+            text("(properties->>'file_path')"),
+            postgresql_where=text("type = 'CodeSnippet'"),
+        ),
         # 需求主键按 system 唯一（仅对非空 requirement_key 生效；其它类型该列为 NULL 不参与）
         UniqueConstraint(
             "system_id",
             "requirement_key",
             name="uq_node_system_requirement_key",
         ),
-        # FIX-08：knowledge_node 的 HNSW 向量索引 idx_node_vector 随 content_vector
-        # 列一并废弃（0003_drop_content_vector 迁移 DROP）；向量检索索引在
-        # node_embedding 表（idx_node_embedding_vector，见 NodeEmbedding）。
+        # knowledge_node 的 HNSW 向量索引随 content_vector 列一并废弃
+        #（0003_drop_content_vector 迁移 DROP）；向量检索索引在 node_embedding 表
+        #（idx_node_embedding_vector，见 NodeEmbedding）。
     )
 
 
@@ -196,7 +205,7 @@ class NodeEmbedding(Base):
     __table_args__ = (
         Index("idx_node_embedding_node", "node_id"),
         Index("idx_node_embedding_node_facet", "node_id", "facet", unique=True),
-        # HNSW 向量索引（参数/opclass 与 FIX-04 统一，m=32/ef_construction=400/vector_ip_ops）
+        # HNSW 向量索引（m=32/ef_construction=400/vector_ip_ops）
         Index(
             "idx_node_embedding_vector",
             "content_vector",
@@ -217,4 +226,33 @@ class RequirementCounter(Base):
     )
     last_value: Mapped[int] = mapped_column(
         default=0, server_default=text("0"), comment="该 system 下需求序号当前值"
+    )
+
+
+class EmbeddingState(Base):
+    """embedding 模型/provider 变更记录（每检测到一次切换插入一行，留历史审计）。
+
+    签名格式 "provider:model"（如 "local:/models/Qwen3-Embedding-0.6B" /
+    "remote:text-embedding-3-small"）。应用启动时比对最近一条 signature 与当前
+    embedding 服务 /health 的 provider+model：不同则告警提醒重嵌或回退（见
+    embedding/consistency.py）。
+    """
+
+    __tablename__ = "embedding_state"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    signature: Mapped[str] = mapped_column(
+        String(256), comment="embedding 签名，格式 provider:model"
+    )
+    detected_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), comment="检测到该签名的时间"
+    )
+
+    __table_args__ = (
+        Index("idx_embedding_state_detected_at", "detected_at"),
     )

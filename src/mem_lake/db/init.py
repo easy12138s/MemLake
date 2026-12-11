@@ -20,6 +20,7 @@ tsvector 触发器。
 import logging
 
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mem_lake.config import get_settings
@@ -81,24 +82,81 @@ async def init_knowledge_schema(session: AsyncSession) -> None:
 
     创建内容：
     - tsvector 触发器 trg_knowledge_node_tsv：
-      BEFORE INSERT OR UPDATE 时用内置 tsvector_update_trigger 维护 content_tsv
-      基于 'chinese' 配置（zhparser 分词）从 title + content 拼接生成
+      BEFORE INSERT OR UPDATE 时用 memlake_knowledge_tsv_trigger 维护 content_tsv
+      基于 'chinese' 配置（zhparser 分词）从 title/content 和类型关键 properties 生成
 
-    幂等：DROP TRIGGER IF EXISTS + CREATE TRIGGER。
+    幂等：存在性守卫——触发器已存在则跳过 DDL（定义变更须走 Alembic 迁移），
+    仅缺失时 DROP TRIGGER IF EXISTS + CREATE TRIGGER。
 
     注：项目隔离由应用层 validate_project_access + FilterSpec（project_id 过滤）
     实现，不创建 RLS 策略（部署连接用户是表 owner，RLS 不 FORCE 时天然绕过）。
     """
-    # tsvector 触发器（PG 内置函数，自动维护 content_tsv）。
-    # 内置 tsvector_update_trigger 支持多列：tsvector_update_trigger(tsv, 'cfg', col1, col2)
-    # 会按权重 D 自动累加，符合需求。
+    exists = await session.execute(
+        text(
+            "SELECT 1 FROM pg_trigger WHERE tgname = 'trg_knowledge_node_tsv' "
+            "AND tgrelid = 'knowledge_node'::regclass"
+        )
+    )
+    if exists.first() is not None:
+        return
+
+    # 类型感知全文索引：仅选择关键 properties，title/content 与新属性均为默认权重。
+    # 与 0009_expand_fts 迁移保持一致；既有触发器变更只能走 Alembic。
+    await session.execute(
+        text(
+            """
+            CREATE OR REPLACE FUNCTION memlake_knowledge_tsv_trigger() RETURNS trigger AS $$
+            DECLARE
+                props_text text := '';
+            BEGIN
+                CASE NEW.type
+                    WHEN 'CodeSnippet' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'name', NEW.properties->>'signature',
+                            NEW.properties->>'file_path', NEW.properties->>'responsibility',
+                            NEW.properties->>'language', NEW.properties->>'snippet');
+                    WHEN 'Requirement' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'module', NEW.properties->>'acceptance_criteria',
+                            NEW.properties->>'external_id');
+                    WHEN 'Pitfall' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'symptom', NEW.properties->>'root_cause',
+                            NEW.properties->>'solution', NEW.properties->>'severity');
+                    WHEN 'Solution' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'approach', NEW.properties->>'version',
+                            NEW.properties->>'alternatives');
+                    WHEN 'DesignIntent' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'rationale', NEW.properties->>'trade_offs',
+                            NEW.properties->>'references');
+                    WHEN 'Decision' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'decision_id', NEW.properties->>'decision');
+                    WHEN 'ProjectProfile' THEN
+                        props_text := concat_ws(' ',
+                            NEW.properties->>'name', NEW.properties->>'description',
+                            NEW.properties->>'tech_stack', NEW.properties->>'architecture',
+                            NEW.properties->>'work_dir', NEW.properties->>'repo');
+                    ELSE
+                        props_text := '';
+                END CASE;
+                NEW.content_tsv := to_tsvector('public.chinese', coalesce(NEW.title, ''))
+                    || to_tsvector('public.chinese', coalesce(NEW.content, ''))
+                    || to_tsvector('public.chinese', props_text);
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql
+            """
+        )
+    )
     await session.execute(text("DROP TRIGGER IF EXISTS trg_knowledge_node_tsv ON knowledge_node"))
     await session.execute(
         text(
             "CREATE TRIGGER trg_knowledge_node_tsv "
             "BEFORE INSERT OR UPDATE ON knowledge_node "
-            "FOR EACH ROW EXECUTE FUNCTION "
-            "tsvector_update_trigger(content_tsv, 'public.chinese', title, content)"
+            "FOR EACH ROW EXECUTE FUNCTION memlake_knowledge_tsv_trigger()"
         )
     )
 
@@ -136,8 +194,38 @@ async def init_database() -> None:
             )
 
 
+async def check_embedding_dimension(session: AsyncSession, expected: int) -> None:
+    """启动时校验 node_embedding.content_vector 的维度与配置一致。
+
+    维度变更需要重建列 + 全量重嵌，不能只改环境变量；不一致时 fail-fast。
+    """
+    try:
+        result = await session.execute(
+            text(
+                "SELECT format_type(atttypid, atttypmod) "
+                "FROM pg_attribute "
+                "WHERE attrelid = 'node_embedding'::regclass "
+                "AND attname = 'content_vector'"
+            )
+        )
+    except SQLAlchemyError as exc:
+        raise RuntimeError(
+            "无法读取 node_embedding.content_vector 类型：表/列不存在或数据库不可用；"
+            "请先执行 alembic upgrade head"
+        ) from exc
+    actual = result.scalar()
+    if actual is None:
+        raise RuntimeError("node_embedding.content_vector 列不存在，请检查迁移")
+    expected_type = f"vector({expected})"
+    if str(actual) != expected_type:
+        raise RuntimeError(
+            f"embedding 维度不匹配：配置 {expected}，数据库列类型 {actual}。"
+            "维度变更需要迁移并全量重嵌，不能只改 EMBEDDING_DIMENSION。"
+        )
+
+
 async def check_migrations_synced(session: AsyncSession) -> None:
-    """启动时校验 Alembic 迁移版本与脚本目录一致（FIX-01 迁移机制）。
+    """启动时校验 Alembic 迁移版本与脚本目录一致。
 
     比对数：
     - 数据库 alembic_version 表登记的当前版本
@@ -159,7 +247,7 @@ async def check_migrations_synced(session: AsyncSession) -> None:
         raise RuntimeError(
             "数据库未登记 Alembic 迁移版本（缺 alembic_version 表）。"
             "全新安装请执行：alembic upgrade head；存量库请执行：alembic stamp head。"
-            "详细见 docs/架构优化修复方案.md FIX-01。"
+            "详见 DEPLOYMENT.md「更新版本」章节。"
         )
 
     result = await session.execute(text("SELECT version_num FROM alembic_version"))

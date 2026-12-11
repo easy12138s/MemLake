@@ -22,6 +22,7 @@ from mem_lake.gateway.middleware import (
     AuditLogMiddleware,
     RateLimitMiddleware,
     RBACMiddleware,
+    ToolSchemaCompactionMiddleware,
 )
 from mem_lake.knowledge.age_store import get_graph_store
 from mem_lake.search.vector import VectorSearcher
@@ -30,6 +31,13 @@ if TYPE_CHECKING:
     from mem_lake.knowledge.age_store import AGEGraphStore
 
 logger = logging.getLogger("mem_lake.gateway.server")
+
+# 初始化响应里的服务级指引：告诉 Agent 技能文档走 MCP 资源按需读取
+SERVER_INSTRUCTIONS = (
+    "角色技能文档通过 MCP 资源按需获取：memlake://skills/{role}/SKILL（主文档）、"
+    "memlake://skills/{role}/REFERENCE（详细参数），或调用 get_skill()。"
+    "不要从 GitHub 下载技能文件。"
+)
 
 
 @dataclass
@@ -48,6 +56,57 @@ class LifespanContext:
     vector_searcher: VectorSearcher
 
 
+async def _detect_embedding_change(embedding_client: EmbeddingClient) -> None:
+    """启动时检测 embedding 模型/provider 是否切换，切换则告警并留痕。
+
+    读 embedding 服务 /health 的 provider+model 构造当前签名，与 embedding_state
+    表最近一条比对：无历史写基线；一致跳过；不一致打 WARNING 并写入新记录。
+    任何异常静默降级（不阻断启动）。
+    """
+    from sqlalchemy import select
+
+    from mem_lake.db.session import AsyncSessionLocal
+    from mem_lake.embedding.consistency import (
+        compute_signature,
+        decide_embedding_change,
+    )
+    from mem_lake.knowledge.models import EmbeddingState
+
+    try:
+        health = await embedding_client.health()
+    except Exception as exc:  # noqa: BLE001 - 健康检查失败不阻断启动
+        logger.warning("embedding 健康检查失败，跳过模型一致性检测: %s", exc)
+        return
+
+    current_sig = compute_signature(health)
+
+    try:
+        async with AsyncSessionLocal() as session:
+            result = await session.execute(
+                select(EmbeddingState).order_by(EmbeddingState.detected_at.desc()).limit(1)
+            )
+            latest_row = result.scalar_one_or_none()
+        latest = latest_row.signature if latest_row is not None else None
+
+        action, changed = decide_embedding_change(latest, current_sig)
+
+        if changed:
+            logger.warning(
+                "检测到 embedding 模型/提供商变更：%s -> %s。存量向量由旧模型生成、"
+                "检索可能不准；请缺省 project_id 调用 reindex_project_vectors 全库重嵌"
+                "（含悬浮需求），或切回原 provider。",
+                latest,
+                current_sig,
+            )
+
+        if action != "unchanged":
+            async with AsyncSessionLocal() as session:
+                session.add(EmbeddingState(signature=current_sig))
+                await session.commit()
+    except Exception as exc:  # noqa: BLE001 - 检测失败不阻断启动
+        logger.warning("embedding 模型一致性检测失败，跳过: %s", exc)
+
+
 @lifespan
 async def app_lifespan(server: FastMCP) -> AsyncIterator[Any]:
     """应用生命周期：启动时初始化共享资源，关闭时清理。
@@ -63,6 +122,7 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[Any]:
     get_lifespan_context() cast 取回），两者在运行时等价，故用 Any 兼容。
     """
     settings = get_settings()
+    settings.validate_runtime()
     logger.info(
         "初始化 lifespan 资源：embedding=%s:%d, graph=%s",
         settings.EMBEDDING_HOST,
@@ -73,6 +133,7 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[Any]:
     # DB 初始化：检查扩展 + 建业务表 + tsvector 触发器 + Alembic 迁移版本校验。
     # 项目隔离由应用层 validate_project_access + FilterSpec 实现（见 db/init.py 设计说明）。
     from mem_lake.db.init import (
+        check_embedding_dimension,
         check_migrations_synced,
         create_tables,
         init_database,
@@ -87,9 +148,13 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[Any]:
         await create_tables(session)
         await init_knowledge_schema(session)
         await session.commit()
+    async with AsyncSessionLocal() as session:
+        await check_embedding_dimension(
+            session, int(settings.EMBEDDING_DIMENSION)
+        )
     logger.info("业务表与 schema 初始化完成")
 
-    # FIX-01：Alembic 迁移版本校验（create_tables 之后，确保增量迁移未被遗漏登记）
+    # Alembic 迁移版本校验（create_tables 之后，确保增量迁移未被遗漏登记）
     async with AsyncSessionLocal() as session:
         await check_migrations_synced(session)
     logger.info("Alembic 迁移版本校验通过")
@@ -106,6 +171,11 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[Any]:
     )
     graph_store = get_graph_store()
     vector_searcher = VectorSearcher(embedding_client)
+
+    # embedding 模型一致性检测：比对本次启动的 embedding 签名与上次记录，切换则告警。
+    # 仅提醒（打 WARNING 日志），不阻断、不强制，由 admin 自行决定重嵌或回退。
+    # 检测失败不阻断启动（与 embedding 依赖可降级的语义一致）。
+    await _detect_embedding_change(embedding_client)
 
     try:
         yield LifespanContext(
@@ -134,14 +204,20 @@ def create_mcp_server() -> FastMCP:
 
     mcp = FastMCP(
         name=settings.MCP_SERVER_NAME,
+        instructions=SERVER_INSTRUCTIONS,
         cache_ttl=300,
         cache_scope="private",
         # auth 不设：AccessKeyAuthMiddleware 负责 X-MCP-Key 认证 + 设置 scope["user"]
+        # 顺序：Auth(on_request) → RateLimit → Audit → SchemaCompaction → RBAC。
+        # RateLimit 先挡住高频请求，Audit 包住 RBAC 以记录授权拒绝；
+        # SchemaCompaction 只压缩 outputSchema，RBAC 最后按角色裁剪工具面。
+        # 未认证拒绝不逐条写审计（认证层已记安全事件），避免拒绝请求刷爆审计表。
         middleware=[
             AccessKeyAuthMiddleware(),
-            RBACMiddleware(),
             RateLimitMiddleware(),
             AuditLogMiddleware(),
+            ToolSchemaCompactionMiddleware(),
+            RBACMiddleware(),
         ],
         lifespan=app_lifespan,
     )
@@ -151,5 +227,10 @@ def create_mcp_server() -> FastMCP:
 
     register_all_tools(mcp)
 
-    logger.info("FastMCP 实例创建完成，工具已注册")
+    # 注册技能文档资源（memlake://skills/...），供 Agent 按需读取
+    from mem_lake.gateway.reference_resources import register_reference_resources
+
+    register_reference_resources(mcp)
+
+    logger.info("FastMCP 实例创建完成，工具与技能资源已注册")
     return mcp

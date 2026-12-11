@@ -57,6 +57,7 @@ class AuditLog(Base):
 
     __table_args__ = (
         Index("idx_audit_actor_created", "actor", "created_at"),
+        Index("idx_audit_action_created", "action", "created_at"),
         Index("idx_audit_target", "target_type", "target_id"),
         Index("idx_audit_project", "project_id"),
     )

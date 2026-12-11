@@ -53,7 +53,7 @@ async def test_submit_lax_no_conflict_auto_approved(monkeypatch):
         svc, "get_settings", lambda: type("S", (), {"LAX_MODE_ENABLED": True})()
     )
 
-    batch, decision = await svc.submit_batch_with_mode(
+    batch, decision, conflict_hint = await svc.submit_batch_with_mode(
         session=None,
         project_id="p1",
         batch_type="publish_requirement",
@@ -79,7 +79,13 @@ async def test_submit_lax_conflict_needs_human_review(monkeypatch):
         return _FakeBatch(status="pending_review")
 
     async def fake_auto_process(session, **kw):
-        return {"decision": "needs_human_review"}
+        return {
+            "decision": "needs_human_review",
+            "conflict_hint": {
+                "has_conflict": True,
+                "conflicting_nodes": [{"similarity": 0.9}],
+            },
+        }
 
     monkeypatch.setattr(svc, "submit_batch", fake_submit_batch)
     monkeypatch.setattr(svc, "auto_process_batch", fake_auto_process)
@@ -87,12 +93,16 @@ async def test_submit_lax_conflict_needs_human_review(monkeypatch):
         svc, "get_settings", lambda: type("S", (), {"LAX_MODE_ENABLED": True})()
     )
 
-    batch, decision = await svc.submit_batch_with_mode(
+    batch, decision, conflict_hint = await svc.submit_batch_with_mode(
         session=None, project_id="p1", batch_type="publish_requirement",
         submitted_by="ak", submitter_role="pm", items=[], lax_mode=True,
         graph_store=object(), embedding_client=object(), vector_searcher=object(),
     )
     assert decision == "needs_human_review"
+    assert conflict_hint == {
+        "has_conflict": True,
+        "conflicting_nodes": [{"similarity": 0.9}],
+    }
 
 
 @pytest.mark.asyncio
@@ -115,7 +125,7 @@ async def test_submit_strict_returns_none_decision(monkeypatch):
         svc, "get_settings", lambda: type("S", (), {"LAX_MODE_ENABLED": True})()
     )
 
-    batch, decision = await svc.submit_batch_with_mode(
+    batch, decision, conflict_hint = await svc.submit_batch_with_mode(
         session=None, project_id="p1", batch_type="publish_requirement",
         submitted_by="ak", submitter_role="pm", items=[], lax_mode=False,
     )
@@ -143,7 +153,7 @@ async def test_submit_global_off_forces_strict(monkeypatch):
         svc, "get_settings", lambda: type("S", (), {"LAX_MODE_ENABLED": False})()
     )
 
-    batch, decision = await svc.submit_batch_with_mode(
+    batch, decision, conflict_hint = await svc.submit_batch_with_mode(
         session=None, project_id="p1", batch_type="submit_dev_artifacts",
         submitted_by="ak", submitter_role="dev", items=[], lax_mode=True,
     )
@@ -192,3 +202,84 @@ def test_write_tool_output_carries_decision():
 
     out2 = WriteToolOutput.from_batch(_FakeBatch(status="pending_review"))
     assert out2.decision is None
+
+
+def test_resolve_write_mode_three_states():
+    """C2/ISSUE-17：回执 mode 三态——strict / lax / 全局熔断（lax_global_off）。"""
+    from mem_lake.gateway.tools._shared import resolve_write_mode
+
+    assert resolve_write_mode(key_lax_mode=False, lax_enabled=True) == "strict"
+    assert resolve_write_mode(key_lax_mode=True, lax_enabled=True) == "lax"
+    assert resolve_write_mode(key_lax_mode=True, lax_enabled=False) == "lax_global_off"
+
+
+def test_write_tool_output_carries_mode():
+    """C2/ISSUE-17：WriteToolOutput.from_batch 透传 mode，缺省 None（兼容旧调用）。"""
+    from mem_lake.gateway.tools._shared import WriteToolOutput
+
+    assert WriteToolOutput.from_batch(_FakeBatch(), mode="strict").mode == "strict"
+    assert WriteToolOutput.from_batch(_FakeBatch()).mode is None
+
+
+def test_write_tool_output_carries_conflict_hint():
+    """宽松 needs_human_review 回执必须带冲突详情，PM 无需再查批次。"""
+    from mem_lake.gateway.tools._shared import WriteToolOutput
+
+    hint = {"has_conflict": True, "conflicting_nodes": [{"similarity": 0.9}]}
+    out = WriteToolOutput.from_batch(
+        _FakeBatch(status="pending_review"),
+        decision="needs_human_review",
+        conflict_hint=hint,
+    )
+    assert out.conflict_hint == hint
+    assert WriteToolOutput.from_batch(_FakeBatch()).conflict_hint is None
+
+
+@pytest.mark.asyncio
+async def test_submit_write_batch_enqueues_vectors_for_floating_lax(monkeypatch):
+    """悬浮需求（project_id=None）宽松自动通过后也必须入队向量补全。
+
+    回归：此前 project_id is not None 守卫会跳过悬浮需求的补向量，
+    导致宽松自动入库的 system 需求永远没有 node_embedding。
+    """
+    import uuid as _uuid
+    from contextlib import asynccontextmanager
+
+    import mem_lake.gateway.tools._shared as shared
+
+    node_id = _uuid.uuid4()
+    seen: dict = {}
+
+    @asynccontextmanager
+    async def fake_session():
+        yield None
+
+    async def fake_submit(session, **kw):
+        return _FakeBatch(), "auto_approved", {"has_conflict": False}
+
+    async def fake_enqueue(project_id, node_ids):
+        seen["project_id"] = project_id
+        seen["node_ids"] = node_ids
+
+    monkeypatch.setattr(shared, "transactional_session", fake_session)
+    monkeypatch.setattr(shared, "submit_batch_with_mode", fake_submit)
+    monkeypatch.setattr(shared, "get_current_lax_mode", lambda: True)
+    monkeypatch.setattr(shared, "get_current_key_id", lambda: "ak_test")
+    monkeypatch.setattr(
+        shared, "get_settings", lambda: type("S", (), {"LAX_MODE_ENABLED": True})()
+    )
+    monkeypatch.setattr(
+        shared, "_lax_lifespan_resources", lambda: (object(), object(), object())
+    )
+    monkeypatch.setattr(shared, "collect_created_node_ids", lambda batch: [node_id])
+    monkeypatch.setattr(shared, "_safe_enqueue_embed", fake_enqueue)
+
+    out = await shared.submit_write_batch(
+        project_id=None,
+        batch_type="publish_requirement",
+        submitter_role="pm",
+        items=[],
+        operation_id=None,
+    )
+    assert out.status == "approved"
+    assert seen == {"project_id": None, "node_ids": [node_id]}

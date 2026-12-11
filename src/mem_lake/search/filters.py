@@ -13,8 +13,12 @@ from datetime import datetime
 from sqlalchemy import ARRAY, Text, cast
 from sqlalchemy.sql.elements import ColumnElement
 
-from mem_lake.knowledge.models import KnowledgeNode
-from mem_lake.knowledge.schema import NODE_TYPES
+from mem_lake.errors import UserInputError
+
+# 注意：mem_lake.knowledge 的任何模块级导入（含 schema）都会触发
+# knowledge.__init__ → repository → filters（部分初始化）的循环
+#（test_fusion 单独收集时实触发）——KnowledgeNode 与 NODE_TYPES
+# 均在函数体内延迟导入
 
 
 @dataclass(frozen=True)
@@ -43,13 +47,15 @@ class FilterSpec:
     def __post_init__(self) -> None:
         """校验 node_types 必须在 NODE_TYPES 白名单内，非法类型立即抛错。"""
         if self.node_types is not None:
+            from mem_lake.knowledge.schema import NODE_TYPES
+
             invalid = set(self.node_types) - NODE_TYPES
             if invalid:
-                raise ValueError(
+                raise UserInputError(
                     f"非法节点类型: {sorted(invalid)}，合法类型: {sorted(NODE_TYPES)}"
                 )
         if self.tags_op not in ("all", "any"):
-            raise ValueError(
+            raise UserInputError(
                 f"非法 tags_op: {self.tags_op!r}，合法值: all/any"
             )
 
@@ -64,6 +70,8 @@ def compile_sqlalchemy(spec: FilterSpec | None) -> list[ColumnElement[bool]]:
     """
     if spec is None:
         return []
+
+    from mem_lake.knowledge.models import KnowledgeNode
 
     clauses: list[ColumnElement[bool]] = []
 
@@ -108,13 +116,15 @@ def compile_sqlalchemy(spec: FilterSpec | None) -> list[ColumnElement[bool]]:
 
 
 def node_active_approved() -> list[ColumnElement[bool]]:
-    """"approved 且未软删除"共享谓词（FIX-20 统一实现）。
+    """"approved 且未软删除"共享谓词（统一实现）。
 
     「内容可被检索」的含义 = status == 'approved' 且 is_deleted = False。
-    此前散落于 repository/search/approval/cli 12 处独立实现，收敛为本函数：
+    统一收敛为本函数：
     - 各调用点 `.where(*node_active_approved())` 组合到既有条件
     - 语义与 compile_sqlalchemy 默认 FilterSpec（status="approved" + exclude_deleted）一致
     """
+    from mem_lake.knowledge.models import KnowledgeNode
+
     return [
         KnowledgeNode.status == "approved",
         KnowledgeNode.is_deleted.is_(False),

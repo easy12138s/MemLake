@@ -46,8 +46,26 @@ Thumbs.db
 
 # 工作区 Agent 记忆/配置（本地私有，不入库）
 .workbuddy/
+.claude/
+AGENTS.md
+CLAUDE.md
+
+# docs 白名单：仅 wiki 入库，其余（plan/superpowers 等会话临时文档）本地保留
+docs/*
+!docs/wiki/
 
 # scripts 白名单：仅项目工具脚本入库，一次性运维脚本本地保留
 scripts/*
 !scripts/__init__.py
 !scripts/calibrate_conflict_threshold.py
+!scripts/cleanup_test_leftovers.py
+!scripts/retrieval_benchmark.py
+
+# opencode 本地计划/会话产物：不入库（防 git add . 误提交）
+.opencode/
+
+# 本地整改报告/计划（会话产物，不入库）
+CODEBASE_AUDIT.md
+REFACTORING_PLAN.md
+REFACTORING_TASKS.md
+FINAL_QUALITY_REPORT.md

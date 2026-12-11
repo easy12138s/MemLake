@@ -4,10 +4,10 @@
 - 当前部署为单进程（Dockerfile.app CMD python -m mem_lake.main）；任务状态
   落库（reindex_task 表）保证跨重启一致且天然可审计，也为未来多 worker 部署
   预留（ACTIVE_TASKS 集合仅防 GC，防重入依赖 DB 状态而非进程内集合）。
-- reindex_project_vectors 工具改为「提交即返回 task_id」，真正重嵌由本模块的
-  _reindex_worker 在后台协程执行，彻底解耦客户端 MCP 调用超时。
+- reindex_project_vectors 工具提交即返回 task_id，真正重嵌由本模块的
+  _reindex_worker 在后台协程执行，避免客户端 MCP 调用超时。
 - worker 内部采用批量 embed + offset 分页遍历全部节点 + 每批独立事务，
-  既大幅提速（减少 HTTP 往返），又根治「>500 节点遗漏」与「56s 长事务」问题。
+  减少 HTTP 往返，避免长事务与分页遗漏。
 - 防重入：同一项目已有 pending/running 任务时，新提交直接返回已有 task_id，
   避免客户端超时重试又触发全量重嵌。
 """
@@ -18,11 +18,12 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, select, update
+from sqlalchemy import CursorResult, func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from mem_lake.embedding.client import EmbeddingClient, get_embedding_client
 from mem_lake.gateway.dependencies import (
-    get_readonly_session,
+    readonly_session,
     transactional_session,
 )
 from mem_lake.gateway.models import (
@@ -79,31 +80,41 @@ async def create_task_record(
 
 async def get_task_record(task_id: uuid.UUID) -> ReindexTask | None:
     """按 task_id 查询任务记录（只读）。"""
-    session = await get_readonly_session()
-    try:
+    async with readonly_session() as session:
         result = await session.execute(
             select(ReindexTask).where(ReindexTask.id == task_id)
         )
         return result.scalar_one_or_none()
-    finally:
-        await session.close()
 
 
-async def find_running_task(project_id: uuid.UUID) -> ReindexTask | None:
-    """查项目是否有 pending/running 任务（防重入用）。返回最新一条或 None。"""
-    session = await get_readonly_session()
-    try:
-        result = await session.execute(
-            select(ReindexTask)
-            .where(
-                ReindexTask.project_id == project_id,
-                ReindexTask.status.in_([TASK_STATUS_PENDING, TASK_STATUS_RUNNING]),
-            )
-            .order_by(ReindexTask.created_at.desc())
+async def get_task_status_counts(session: AsyncSession) -> dict[str, int]:
+    """重嵌任务按状态计数（可视化总览用，只读）。"""
+    result = await session.execute(
+        select(ReindexTask.status, func.count()).group_by(ReindexTask.status)
+    )
+    return {status: int(cnt) for status, cnt in result.all()}
+
+
+async def find_running_task(project_id: uuid.UUID | None) -> ReindexTask | None:
+    """查与请求范围冲突的 pending/running 范围任务，排除指定节点补向量任务。
+
+    项目请求匹配同项目或能覆盖它的全库任务；全库请求返回任一项目/全库冲突，
+    由调用方判断能否复用，避免把项目任务误当作全库任务。
+    """
+    async with readonly_session() as session:
+        stmt = select(ReindexTask).where(
+            ReindexTask.target_node_ids.is_(None),
+            ReindexTask.status.in_([TASK_STATUS_PENDING, TASK_STATUS_RUNNING]),
         )
+        if project_id is not None:
+            stmt = stmt.where(
+                or_(
+                    ReindexTask.project_id == project_id,
+                    ReindexTask.project_id.is_(None),
+                )
+            )
+        result = await session.execute(stmt.order_by(ReindexTask.created_at.desc()))
         return result.scalars().first()
-    finally:
-        await session.close()
 
 
 async def _patch_task(task_id: uuid.UUID, **fields: Any) -> None:
@@ -157,9 +168,8 @@ async def _reindex_worker(
     状态机：pending → running → done / failed。进度（processed/total）实时落库，
     供 get_reindex_status 轮询。异常时整体标记 failed 并记录 error。
 
-    project_id 可为 None：仅「嵌入指定节点」任务（start_embed_nodes_task）允许
-    project_id 为空，此类任务在下面 target_node_ids 分支提前 return，不会进入
-    需要按项目过滤的整库扫描路径（list/count 均要求非空 project_id）。
+    project_id 可为 None：指定节点任务表示节点可跨项目/悬浮；范围重嵌任务表示
+    不添加项目过滤，由同一扫描路径覆盖项目节点与悬浮需求。
     """
     try:
         # 防重入 DB 抢占：仅当任务仍为 pending 时置 running（条件更新）。
@@ -181,9 +191,7 @@ async def _reindex_worker(
             )
             return
 
-        # 进入整库扫描（按项目过滤）：只有 project_id 非空的任务才会走到此路径
-        # （project_id=None 的嵌入任务已在上方 return），此处防御性断言供类型收窄。
-        assert project_id is not None
+        # 范围扫描：project_id 非空时按项目过滤，None 时全库；指定节点任务已在上方返回。
         async with transactional_session() as session:
             total = await count_nodes_by_project(
                 session, project_id=project_id, status="approved"
@@ -303,6 +311,20 @@ def _spawn_worker(
     return task
 
 
+async def _start_task(
+    project_id: uuid.UUID | None,
+    actor: str,
+    batch_size: int | None,
+    *,
+    target_node_ids: list[uuid.UUID] | None,
+) -> tuple[uuid.UUID, int]:
+    """建任务记录 + 启动后台 worker（start_embed_nodes_task / start_reindex_task 共用信封）。"""
+    size = batch_size or DEFAULT_BATCH_SIZE
+    task_id = await create_task_record(project_id, actor, target_node_ids=target_node_ids)
+    _spawn_worker(project_id, task_id, actor, size, get_embedding_client())
+    return task_id, size
+
+
 async def start_embed_nodes_task(
     project_id: uuid.UUID | None,
     node_ids: list[uuid.UUID],
@@ -311,19 +333,16 @@ async def start_embed_nodes_task(
 ) -> uuid.UUID:
     """异步提交「仅嵌入指定节点」任务：建记录 + 启动后台 worker，返回 task_id。
 
-    用于审批通过后将新建节点（content_vector=NULL）的向量化延迟到后台执行，
+    用于审批通过后将新建节点（暂无 node_embedding 向量记录）的向量化延迟到后台执行，
     彻底解耦审批 MCP 调用与 embedding 耗时，避免大批次审批超时。
     project_id 允许为空：悬浮 system 需求（project_id=None）节点嵌入只需按
     node_ids 定位，无需项目过滤。
     """
     if not node_ids:
         raise ValueError("start_embed_nodes_task: node_ids 不能为空")
-    size = batch_size or DEFAULT_BATCH_SIZE
-    task_id = await create_task_record(
-        project_id, actor, target_node_ids=list(node_ids)
+    task_id, _ = await _start_task(
+        project_id, actor, batch_size, target_node_ids=list(node_ids)
     )
-    embedding_client = get_embedding_client()
-    _spawn_worker(project_id, task_id, actor, size, embedding_client)
     logger.info(
         "embed-nodes task %s started: project=%s node_count=%d",
         task_id,
@@ -334,13 +353,10 @@ async def start_embed_nodes_task(
 
 
 async def start_reindex_task(
-    project_id: uuid.UUID, actor: str, batch_size: int | None = None
+    project_id: uuid.UUID | None, actor: str, batch_size: int | None = None
 ) -> uuid.UUID:
-    """异步提交重嵌任务：建记录 + 启动后台 worker，返回 task_id。"""
-    size = batch_size or DEFAULT_BATCH_SIZE
-    task_id = await create_task_record(project_id, actor)
-    embedding_client = get_embedding_client()
-    _spawn_worker(project_id, task_id, actor, size, embedding_client)
+    """异步提交项目/全库重嵌任务：建记录 + 启动后台 worker，返回 task_id。"""
+    task_id, size = await _start_task(project_id, actor, batch_size, target_node_ids=None)
     logger.info(
         "reindex task %s started: project=%s batch_size=%d", task_id, project_id, size
     )
@@ -380,13 +396,9 @@ async def reconcile_orphan_tasks() -> int:
                 error=None,
                 finished_at=None,
             )
-            task = asyncio.create_task(
-                _reindex_worker(
-                    t.project_id, t.id, t.created_by, DEFAULT_BATCH_SIZE, embedding_client
-                )
+            _spawn_worker(
+                t.project_id, t.id, t.created_by, DEFAULT_BATCH_SIZE, embedding_client
             )
-            ACTIVE_TASKS.add(task)
-            task.add_done_callback(ACTIVE_TASKS.discard)
         else:
             await _patch_task(
                 t.id,

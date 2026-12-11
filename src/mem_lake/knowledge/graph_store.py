@@ -65,6 +65,19 @@ class GraphStore(ABC):
         """
 
     @abstractmethod
+    async def sync_node_project_id(
+        self,
+        session: AsyncSession,
+        node_id: uuid.UUID,
+        project_id: uuid.UUID | None,
+    ) -> None:
+        """按 id 幂等更新图节点的 project_id（None=移除属性，回悬浮态）。
+
+        用于悬浮 ↔ 项目绑定时保持图投影与 PG 表一致；节点不存在静默无操作
+        （图投影非真相源，一致性以 PG 为准）。
+        """
+
+    @abstractmethod
     async def neighbors(
         self,
         session: AsyncSession,
@@ -81,10 +94,23 @@ class GraphStore(ABC):
         node_id: uuid.UUID,
         depth: int = 2,
     ) -> list[dict[str, Any]]:
-        """邻居遍历并透出路径边类型与跳数（FIX-10：收口检索层鸭子类型调用）。
+        """邻居遍历并透出路径边类型与跳数（收口检索层鸭子类型调用）。
 
         返回结构化结果列表，每项：{"node": <agtype 节点 dict>, "edge_types": [label...],
         "depth": <跳数>}。depth 为路径跳数（= len(edge_types)）。同一目标节点若经
         多条路径到达，保留跳数最小者。遍历为无向，direction 无第一语义，不返回方向。
         供 get_requirement_context 替换 unknown 占位（search.graph.context_traverse）。
+        """
+
+    @abstractmethod
+    async def subgraph_edges(
+        self,
+        session: AsyncSession,
+        node_ids: list[uuid.UUID],
+    ) -> list[dict[str, Any]]:
+        """返回 node_ids 集合内部的有向边（两端点均在集合内）。
+
+        每项：{"source": str, "target": str, "edge_type": str, "properties": dict}。
+        source/target 为图节点 id 属性字符串（与 knowledge_node.id 一致）；
+        node_ids 为空返回空列表（不触 AGE）。
         """

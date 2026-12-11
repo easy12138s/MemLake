@@ -37,6 +37,11 @@ class ApprovalBatch(Base):
     project_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), nullable=True, comment="归属项目（悬浮 system 需求批次可为空）"
     )
+    submission_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="批量提交分组 ID（publish_requirements 同一批共享；单条工具为 NULL）",
+    )
     batch_type: Mapped[str] = mapped_column(
         String(64),
         nullable=False,
@@ -78,6 +83,8 @@ class ApprovalBatch(Base):
     __table_args__ = (
         # PDD 4.5 索引：(project_id, status, submitted_at)
         Index("idx_approval_batch_status", "project_id", "status", "submitted_at"),
+        # 批量提交分组索引：显式命名与 0005 迁移一致（避免 ORM/迁移索引名漂移）
+        Index("idx_approval_batch_submission", "submission_id"),
         # 幂等键联合唯一约束：(submitted_by, batch_type, operation_id)
         # PostgreSQL NULL 语义：operation_id=NULL 不参与唯一性比较
         UniqueConstraint(
@@ -141,3 +148,41 @@ class ApprovalItem(Base):
         # PDD 4.5 索引：(batch_id, seq)
         Index("idx_approval_item_batch", "batch_id", "seq"),
     )
+
+
+def iter_created_node_items(batch: "ApprovalBatch") -> list["ApprovalItem"]:
+    """批次内「新建节点」审批项（node + create）——冲突检测与写入执行共用口径。"""
+    return [it for it in (batch.items or []) if it.item_type == "node" and it.action == "create"]
+
+
+def collect_created_node_ids(batch: "ApprovalBatch") -> list[uuid.UUID]:
+    """批次内已回填 target_id 的新建节点 ID（写入回执 / 补向量入队共用口径）。"""
+    return [
+        it.target_id
+        for it in (batch.items or [])
+        if it.item_type == "node" and it.action == "create" and it.target_id is not None
+    ]
+
+
+def build_created_nodes_payload(batch: "ApprovalBatch") -> list[dict[str, Any]]:
+    """批次内新建节点的回执清单（ISSUE-16）：[{ref, node_id, node_type, title}]。
+
+    submit 宽松回执（WriteToolOutput.from_batch）与审批回执
+    （AutoProcessOutput / ApprovalResultOutput）共用本口径——同一数据的
+    确定性来源，避免两条回执链各写一份导致漂移。
+    """
+    return [
+        {
+            "ref": (it.payload or {}).get("ref"),
+            "node_id": str(it.target_id),
+            "node_type": it.entity_type,
+            "title": (it.payload or {}).get("title"),
+        }
+        for it in iter_created_node_items(batch)
+        if it.target_id is not None
+    ]
+
+
+def count_created_edges(batch: "ApprovalBatch") -> int:
+    """批次内边项数量（建边失败即整批回滚，无部分失败态，计数即实际边数）。"""
+    return sum(1 for it in (batch.items or []) if it.item_type == "edge")

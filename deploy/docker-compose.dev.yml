@@ -1,0 +1,10 @@
+# 本地开发专用叠加文件：显式发布 DB/embedding 端口，便于本机直连。
+# 生产部署不要使用本文件：
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"
+  embedding:
+    ports:
+      - "127.0.0.1:8001:8001"

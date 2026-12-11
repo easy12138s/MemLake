@@ -8,11 +8,10 @@ services:
       dockerfile: Dockerfile.pg
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-memlake}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-memlake}
+      # 必须显式设置；不再提供可预测默认口令。本地开发见 docker-compose.dev.yml。
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_DB: ${POSTGRES_DB:-memlake}
-    ports:
-      # 生产环境建议移除本端口映射（或防火墙限制），避免 DB 直连绕过应用层权限
-      - "5432:5432"
+    # 默认不发布数据库端口。需要本机直连时使用 docker-compose.dev.yml。
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./init:/docker-entrypoint-initdb.d
@@ -36,12 +35,19 @@ services:
         DOWNLOAD_MODEL: ${DOWNLOAD_MODEL:-true}
         DOWNLOAD_RERANK_MODEL: ${DOWNLOAD_RERANK_MODEL:-true}
         TORCH_CUDA: ${TORCH_CUDA:-false}
-    ports:
-      # 生产环境建议移除本端口映射（或防火墙限制），仅保留容器网络内访问
-      - "8001:8001"
+        EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
+    # 默认不发布 embedding 端口；仅容器网络内访问。
     environment:
       # 推理设备：默认 cpu；GPU（TORCH_CUDA=true）时改为 cuda
       DEVICE: ${EMBEDDING_DEVICE:-cpu}
+      # provider：local（本地推理，默认）/ remote（第三方 API 转发，与 build arg 一致）
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
+      # remote 模式目标向量维度（与 app 侧 EMBEDDING_DIMENSION 对齐）
+      EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-1024}
+      # remote 模式三方 API 配置（local 模式忽略）
+      EMBEDDING_API_BASE: ${EMBEDDING_API_BASE:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_API_MODEL: ${EMBEDDING_API_MODEL:-}
       # encode 内部批大小：低配 CPU 部署实测批量 pad 导致注意力开销激增
       #（10 条单请求 400s vs 逐条 150s），且批量叠放大请求易触发 OOM，默认置 1
       EMBEDDING_ENCODE_BATCH_SIZE: ${EMBEDDING_ENCODE_BATCH_SIZE:-1}
@@ -69,6 +75,9 @@ services:
       dockerfile: deploy/Dockerfile.app
     ports:
       - "8000:8000"
+      # 可视化控制台默认不暴露到宿主机：需要时取消下一行注释，
+      # 并务必先在 .env 设置非空 VISUAL_PASSWORD（否则应用拒绝启动）。
+      # - "8090:8090"
     depends_on:
       postgres:
         condition: service_healthy
@@ -77,9 +86,18 @@ services:
     environment:
       # 凭据变量化贯穿（AUDIT §2.7）：修改 .env 中 POSTGRES_* 即可换密码，
       # compose 变量替换在 environment 层生效（此前硬编码导致 .env 修改无效）
-      DATABASE_URL: postgresql+psycopg_async://${POSTGRES_USER:-memlake}:${POSTGRES_PASSWORD:-memlake}@postgres:5432/${POSTGRES_DB:-memlake}
+      DATABASE_URL: postgresql+psycopg_async://${POSTGRES_USER:-memlake}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-memlake}
       EMBEDDING_HOST: embedding
       EMBEDDING_PORT: "8001"
+      # 可视化控制台（默认不启动）
+      VISUAL_ENABLED: ${VISUAL_ENABLED:-false}
+      VISUAL_HOST: ${VISUAL_HOST:-0.0.0.0}
+      VISUAL_PORT: ${VISUAL_PORT:-8090}
+      VISUAL_USERNAME: ${VISUAL_USERNAME:-memlake_view}
+      # VISUAL_PASSWORD 不在此声明：由 env_file(../.env) 注入，避免 environment
+      # 默认值覆盖 .env 中的真实口令。未设置且 VISUAL_ENABLED=true 时应用拒绝启动。
+      VISUAL_SESSION_SECRET: ${VISUAL_SESSION_SECRET:-}
+      VISUAL_GRAPH_MAX_NODES: ${VISUAL_GRAPH_MAX_NODES:-1000}
     env_file:
       - ../.env
     healthcheck:

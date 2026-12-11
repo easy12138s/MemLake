@@ -1,0 +1,51 @@
+/* ============================================================
+   MemLake 控制台 · 补充样式层
+   主视觉由 vendored Tailwind browser + index.html 内联
+   text/tailwindcss 块（设计 token + @theme）承载；本文件只放
+   Tailwind 不便表达的少量补充（字体、显隐优先级、滚动条等）。
+   ============================================================ */
+
+/* 本地字体（latin 子集，中文回落系统 PingFang/雅黑；内网零外部请求） */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/static/vendor/fonts/inter-latin-400-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/static/vendor/fonts/inter-latin-500-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/static/vendor/fonts/inter-latin-600-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/static/vendor/fonts/jetbrains-mono-latin-400-normal.woff2") format("woff2");
+}
+
+/* 显隐控制：必须压过任何 utility 的 display（视图切换/login 切换） */
+.hidden { display: none !important; }
+
+/* 滚动条（WebKit）：深色细化 */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--ml-line); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: var(--ml-ink-3); }
+
+::selection { background: var(--ml-brand-subtle); }
+
+/* 图谱详情面板中的可点击邻居/节点（跳转详情） */
+.link { color: var(--ml-brand); cursor: pointer; }
+.link:hover { text-decoration: underline; }

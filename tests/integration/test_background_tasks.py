@@ -118,6 +118,106 @@ async def test_reindex_worker_processes_all_with_pagination(init_tables, mock_em
     assert await _projects_embedded_count(project_id) == 7
 
 
+async def test_reindex_worker_all_scope_includes_floating_nodes(
+    init_tables, mock_embedding_client, monkeypatch
+):
+    """全库范围任务复用同一 worker，同时处理项目节点和悬浮需求。"""
+    from sqlalchemy import delete, func, select
+
+    from mem_lake.knowledge.models import KnowledgeNode, NodeEmbedding
+
+    _mock_embed(mock_embedding_client)
+    project_id = uuid.uuid4()
+    await _seed_nodes(project_id, 1)
+    async with AsyncSessionLocal() as session:
+        project_node_id = await session.scalar(
+            select(KnowledgeNode.id).where(KnowledgeNode.project_id == project_id)
+        )
+        floating = KnowledgeNode(
+            project_id=None,
+            system_id=uuid.uuid4(),
+            type="Requirement",
+            title="全库重嵌悬浮需求",
+            content="floating",
+            status="approved",
+            is_deleted=False,
+            created_by="ak_seed",
+            properties={"priority": "P1"},
+            tags=[],
+        )
+        session.add(floating)
+        await session.flush()
+        floating_id = floating.id
+        await session.commit()
+
+    scoped_ids = [project_node_id, floating_id]
+
+    async def count_scoped(session, *, project_id, status="approved"):
+        if project_id is not None:
+            return 0
+        result = await session.execute(
+            select(func.count())
+            .select_from(KnowledgeNode)
+            .where(KnowledgeNode.id.in_(scoped_ids))
+        )
+        return int(result.scalar_one())
+
+    async def list_scoped(
+        session,
+        *,
+        project_id,
+        node_type=None,
+        status="approved",
+        limit=100,
+        offset=0,
+        order_by=None,
+    ):
+        if project_id is not None:
+            return []
+        result = await session.execute(
+            select(KnowledgeNode)
+            .where(KnowledgeNode.id.in_(scoped_ids))
+            .order_by(KnowledgeNode.id)
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(result.scalars().all())
+
+    monkeypatch.setattr(background_tasks, "count_nodes_by_project", count_scoped)
+    monkeypatch.setattr(background_tasks, "list_nodes_by_project", list_scoped)
+
+    task_id = await create_task_record(None, "ak_admin")
+    try:
+        await _reindex_worker(None, task_id, "ak_admin", 50, mock_embedding_client)
+
+        record = await get_task_record(task_id)
+        assert record.status == TASK_STATUS_DONE
+        assert record.total == 2
+        assert record.processed == 2
+        assert record.reindexed == 2
+
+        async with AsyncSessionLocal() as session:
+            embedded_ids = set(
+                (
+                    await session.execute(
+                        select(NodeEmbedding.node_id).where(
+                            NodeEmbedding.node_id.in_(scoped_ids)
+                        )
+                    )
+                ).scalars()
+            )
+        assert embedded_ids == set(scoped_ids)
+    finally:
+        async with AsyncSessionLocal() as session:
+            await session.execute(
+                delete(NodeEmbedding).where(NodeEmbedding.node_id.in_(scoped_ids))
+            )
+            await session.execute(
+                delete(KnowledgeNode).where(KnowledgeNode.id.in_(scoped_ids))
+            )
+            await session.commit()
+
+
 async def test_reindex_worker_empty_project(init_tables, mock_embedding_client):
     """空项目 reindex：total=0、processed=0、status=done（不报错）。"""
     _mock_embed(mock_embedding_client)
@@ -299,6 +399,61 @@ async def test_find_running_task_states(init_tables):
     # 返回最新一条 running/pending
     assert found.id in (pending_id, running_id)
     assert found.id != done_id
+
+
+async def test_find_running_task_uses_range_scope_and_ignores_node_tasks(init_tables):
+    """范围防重入排除节点级任务，并把全库视为项目请求的覆盖范围。"""
+    from sqlalchemy import delete
+
+    project_id = uuid.uuid4()
+    task_ids: list[uuid.UUID] = []
+    try:
+        node_task_id = await create_task_record(
+            project_id, "ak_admin", target_node_ids=[uuid.uuid4()]
+        )
+        task_ids.append(node_task_id)
+        assert await find_running_task(project_id) is None
+
+        project_task_id = await create_task_record(project_id, "ak_admin")
+        task_ids.append(project_task_id)
+        project_task = await find_running_task(project_id)
+        assert project_task is not None
+        assert project_task.id == project_task_id
+
+        all_task_id = await create_task_record(None, "ak_admin")
+        task_ids.append(all_task_id)
+        covering_task = await find_running_task(project_id)
+        assert covering_task is not None
+        assert covering_task.id == all_task_id
+
+        floating_node_task_id = await create_task_record(
+            None, "ak_admin", target_node_ids=[uuid.uuid4()]
+        )
+        task_ids.append(floating_node_task_id)
+        all_task = await find_running_task(None)
+        assert all_task is not None
+        assert all_task.id == all_task_id
+    finally:
+        async with AsyncSessionLocal() as session:
+            await session.execute(delete(ReindexTask).where(ReindexTask.id.in_(task_ids)))
+            await session.commit()
+
+
+async def test_find_running_task_all_scope_detects_project_conflict(init_tables):
+    """全库请求必须发现项目范围冲突，不能误建第二个重嵌任务。"""
+    from sqlalchemy import delete
+
+    project_task_id = await create_task_record(uuid.uuid4(), "ak_admin")
+    try:
+        conflict = await find_running_task(None)
+        assert conflict is not None
+        assert conflict.id == project_task_id
+    finally:
+        async with AsyncSessionLocal() as session:
+            await session.execute(
+                delete(ReindexTask).where(ReindexTask.id == project_task_id)
+            )
+            await session.commit()
 
 
 async def test_reconcile_orphan_tasks(init_tables):

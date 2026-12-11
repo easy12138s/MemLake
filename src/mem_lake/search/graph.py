@@ -20,6 +20,7 @@ from typing import Any, Iterable
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from mem_lake.errors import UserInputError
 from mem_lake.knowledge.graph_store import GraphStore
 from mem_lake.knowledge.models import KnowledgeNode
 from mem_lake.knowledge.schema import MAX_TRAVERSAL_DEPTH
@@ -28,7 +29,7 @@ from mem_lake.search.fusion import SearchResult, _truncate
 
 
 def _clamp_depth(depth: int) -> int:
-    """遍历深度 clamp（FIX-15 纵深防御）：上界 MAX_TRAVERSAL_DEPTH，下界 1。
+    """遍历深度 clamp：上界 MAX_TRAVERSAL_DEPTH，下界 1。
 
     存储层（age_store.neighbors）亦 clamp，此处检索层入口再兜一层，
     避免深度参数在到达存储层前被组合放大（如 impact_analysis 多跳展开）。
@@ -57,6 +58,31 @@ def _extract_node_ids(agtype_dicts: Iterable[Any]) -> list[uuid.UUID]:
         if nid is not None:
             ids.append(nid)
     return ids
+
+
+def _dedupe_append(
+    dicts: Iterable[Any], seen: set[str], out: list[dict[str, Any]]
+) -> None:
+    """agtype 邻居去重追加：按 properties.id 去重后追加到 out（非 dict 跳过）。"""
+    for d in dicts:
+        if not isinstance(d, dict):
+            continue
+        nid = (d.get("properties") or {}).get("id")
+        if nid and nid not in seen:
+            seen.add(nid)
+            out.append(d)
+
+
+def _filter_by_approved_ids(
+    dicts: Iterable[Any], approved_ids: set[str]
+) -> list[dict[str, Any]]:
+    """保留 properties.id 在 approved 集中的节点（图投影统一经 PG 状态过滤）。"""
+    return [
+        d
+        for d in dicts
+        if isinstance(d, dict)
+        and (d.get("properties") or {}).get("id") in approved_ids
+    ]
 
 
 class GraphSearcher:
@@ -195,6 +221,9 @@ class GraphSearcher:
                     tags=node.tags or [],
                     edge_types=ctx.get("edge_types") if ctx else None,
                     graph_depth=ctx.get("depth") if ctx else None,
+                    requirement_key=node.requirement_key,
+                    status=node.status,
+                    source_doc=(node.properties or {}).get("source_doc"),
                     # 数据信任字段
                     version=node.version,
                 )
@@ -224,28 +253,31 @@ class GraphSearcher:
 
         返回：
             {
-                "requirement": <node dict or None>,
-                "codes": [<node dict>, ...],       # 直接实现该需求的代码
-                "dependencies": [<node dict>, ...], # 代码依赖链（去重）
-                "solutions": [<node dict>, ...],   # 代码对应的实现方案
-                "design_intents": [<node dict>, ...], # 方案体现的设计意图
+                "requirement": <node dict>,         # 不存在时抛 ValueError
+                "codes": [...], "dependencies": [...],
+                "solutions": [...], "design_intents": [...],
+                "pitfalls": [<node dict>, ...],     # described_by/references 挂载的踩坑
             }
         """
-        # 1. 需求节点：PG 查询（存在 + approved + 未软删除），不存在返回全空结果
+        # 1. 需求节点三态区分（避免「UUID 不存在」被误判为「无影响范围」）：
+        #    - DB 无行（拼错/幻觉 UUID）→ ValueError（工具层转 ToolError）
+        #    - 行存在但归档/软删 → 全空结构（既有语义，归档不构成影响范围）
+        #    - approved → 正常分析
         req_row = (
             await session.execute(
-                select(KnowledgeNode)
-                .where(KnowledgeNode.id == requirement_id)
-                .where(*node_active_approved())
+                select(KnowledgeNode).where(KnowledgeNode.id == requirement_id)
             )
         ).scalar_one_or_none()
         if req_row is None:
+            raise UserInputError(f"需求节点不存在或已删除: {requirement_id}")
+        if req_row.status != "approved" or req_row.is_deleted:
             return {
                 "requirement": None,
                 "codes": [],
                 "dependencies": [],
                 "solutions": [],
                 "design_intents": [],
+                "pitfalls": [],
             }
         requirement = {
             "id": str(req_row.id),
@@ -274,44 +306,26 @@ class GraphSearcher:
             if code_id is None:
                 continue
 
-            # 3a. 依赖链遍历（depth=max_depth，FIX-15 clamp 上界）
+            # 3a. 依赖链遍历（depth=max_depth，clamp 上界）
             dep_dicts = await self._graph_store.neighbors(
                 session, code_id, edge_type="depends_on", depth=_clamp_depth(max_depth)
             )
-            for dep in dep_dicts:
-                if isinstance(dep, dict):
-                    dep_id = (dep.get("properties") or {}).get("id")
-                    if dep_id and dep_id not in seen_dep_ids:
-                        seen_dep_ids.add(dep_id)
-                        all_dependencies.append(dep)
+            _dedupe_append(dep_dicts, seen_dep_ids, all_dependencies)
 
             # 3b. 实现方案（CodeSnippet --realized_by--> Solution）
             sol_dicts = await self._graph_store.neighbors(
                 session, code_id, edge_type="realized_by", depth=1
             )
-            for sol in sol_dicts:
-                if isinstance(sol, dict):
-                    sol_id = (sol.get("properties") or {}).get("id")
-                    if sol_id and sol_id not in seen_sol_ids:
-                        seen_sol_ids.add(sol_id)
-                        all_solutions.append(sol)
+            _dedupe_append(sol_dicts, seen_sol_ids, all_solutions)
 
         # 4. PG 过滤 codes/dependencies/solutions（archived 图投影保留但按状态过滤）
         approved_ids = await self._query_approved_ids(
             session, _extract_node_ids([*code_dicts, *all_dependencies, *all_solutions])
         )
 
-        def _filter_approved(dicts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            return [
-                d
-                for d in dicts
-                if isinstance(d, dict)
-                and (d.get("properties") or {}).get("id") in approved_ids
-            ]
-
-        codes = _filter_approved(code_dicts)
-        dependencies = _filter_approved(all_dependencies)
-        solutions = _filter_approved(all_solutions)
+        codes = _filter_by_approved_ids(code_dicts, approved_ids)
+        dependencies = _filter_by_approved_ids(all_dependencies, approved_ids)
+        solutions = _filter_by_approved_ids(all_solutions, approved_ids)
 
         # 5. 仅对 approved 的方案展开设计意图（Solution --embodies--> DesignIntent）
         #    （归档方案不再展开其意图：方案已不构成影响范围，其意图同样不算）
@@ -324,12 +338,7 @@ class GraphSearcher:
             intent_dicts = await self._graph_store.neighbors(
                 session, sol_uuid, edge_type="embodies", depth=1
             )
-            for intent in intent_dicts:
-                if isinstance(intent, dict):
-                    intent_id = (intent.get("properties") or {}).get("id")
-                    if intent_id and intent_id not in seen_intent_ids:
-                        seen_intent_ids.add(intent_id)
-                        all_intents.append(intent)
+            _dedupe_append(intent_dicts, seen_intent_ids, all_intents)
 
         intent_approved_ids = await self._query_approved_ids(
             session, _extract_node_ids(all_intents)
@@ -341,12 +350,59 @@ class GraphSearcher:
             and (d.get("properties") or {}).get("id") in intent_approved_ids
         ]
 
+        # 6. 契约资产纳入影响范围：described_by 挂载的 Pitfall 与 references
+        #    显式声明的资产，按 node 类型归入对应段。
+        pit_dicts = await self._graph_store.neighbors(
+            session, requirement_id, edge_type="described_by", depth=1
+        )
+        ref_dicts = await self._graph_store.neighbors(
+            session, requirement_id, edge_type="references", depth=1
+        )
+
+        # 按 AGE label 归类（CodeSnippet/Solution/DesignIntent/Pitfall），同 id 去重
+        # 键对齐 AGE 节点 label（节点类型名，首字母大写）
+        grouped: dict[str, list[dict[str, Any]]] = {
+            "CodeSnippet": [], "Solution": [], "DesignIntent": [], "Pitfall": [],
+        }
+        seen: set[str] = set()
+        for d in [*pit_dicts, *ref_dicts]:
+            if not isinstance(d, dict):
+                continue
+            nid = (d.get("properties") or {}).get("id")
+            label = d.get("label")
+            if not nid or nid in seen or label not in grouped:
+                continue
+            seen.add(nid)
+            grouped[label].append(d)
+
+        # 与主链去重（同一节点可能既有 realized_by 又有 references）
+        main_seen = set(_extract_node_ids(
+            [*codes, *dependencies, *solutions, *design_intents]
+        ))
+        # 过滤主链重复 + PG approved 过滤（一次性查剩余 id）
+        remain = [
+            d for seg in grouped.values() for d in seg
+            if (d.get("properties") or {}).get("id") not in main_seen
+        ]
+        ref_approved_ids = await self._query_approved_ids(
+            session, _extract_node_ids(remain)
+        )
+
+        def _ref(seg: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return _filter_by_approved_ids(seg, ref_approved_ids)
+
+        codes = [*codes, *_ref(grouped["CodeSnippet"])]
+        solutions = [*solutions, *_ref(grouped["Solution"])]
+        design_intents = [*design_intents, *_ref(grouped["DesignIntent"])]
+        pitfalls = _ref(grouped["Pitfall"])
+
         return {
             "requirement": requirement,
             "codes": codes,
             "dependencies": dependencies,
             "solutions": solutions,
             "design_intents": design_intents,
+            "pitfalls": pitfalls,
         }
 
     async def _query_approved_ids(

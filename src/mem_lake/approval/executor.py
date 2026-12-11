@@ -1,4 +1,4 @@
-"""审批执行写入（FIX-24 从 service.py 拆出的 executor 模块）。
+"""审批执行写入。
 
 职责：审批通过（review_approve）与拒绝（review_reject）的状态机推进，及
 node/edge 的执行写入（_execute_node_create / _execute_node_update /
@@ -19,20 +19,26 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mem_lake.approval.conflict import detect_conflicts
-from mem_lake.approval.models import ApprovalBatch, ApprovalItem
+from mem_lake.approval.models import ApprovalBatch, ApprovalItem, iter_created_node_items
 from mem_lake.approval.repository import (
     STATUS_APPROVED,
-    STATUS_PENDING_REVIEW,
     STATUS_REJECTED,
-    BatchStatusError,
-    get_batch_detail,
+    get_pending_batch,
 )
 from mem_lake.approval.validation import PayloadValidationError
 from mem_lake.audit.service import write_audit_log
 from mem_lake.embedding.client import EmbeddingClient
 from mem_lake.knowledge.embed import build_embed_text
 from mem_lake.knowledge.graph_store import GraphStore
-from mem_lake.knowledge.repository import add_edge, create_node, get_node, update_node
+from mem_lake.knowledge.repository import (
+    add_edge,
+    create_node,
+    get_node,
+    get_nodes_by_ids,
+    regenerate_node_vectors_batch,
+    set_node_project,
+    update_node,
+)
 from mem_lake.observability.metrics import APPROVAL_BATCHES
 from mem_lake.search.vector import VectorSearcher
 
@@ -74,6 +80,7 @@ async def review_approve(
     vector_searcher: VectorSearcher,
     review_comment: str | None = None,
     conflict_query_vectors: list[list[float]] | None = None,
+    precomputed_checked_updates: int | None = None,
 ) -> ApprovalBatch:
     """审批通过：原子写入 knowledge_node 表与 AGE 图，生成 conflict_hint。
 
@@ -93,32 +100,43 @@ async def review_approve(
     不 commit。
 
     conflict_query_vectors：调用方（auto_process_batch）已预计算的冲突查询向量
-    （与内部构造顺序一致），非 None 时跳过内部重新 embed，消除重复计算
-    （AUDIT §2.12）。
+    （与内部构造顺序一致），非 None 时跳过内部重新 embed，消除重复计算。
     """
-    batch = await get_batch_detail(session, batch_id)
+    batch = await get_pending_batch(session, batch_id, verb="审批通过")
 
-    # 1. 状态校验
-    if batch.status != STATUS_PENDING_REVIEW:
-        raise BatchStatusError(
-            f"批次状态不允许审批通过: 当前={batch.status}, 期望={STATUS_PENDING_REVIEW}"
+    # 0. 写入前预检 update 目标：任一节点缺失/已删除则整批拒绝（避免 50 项里
+    # 最后一项失败导致全部回滚，且回执能指明具体 node_id）。
+    update_ids = [
+        nid
+        for nid in (
+            _to_uuid(item.payload.get("node_id"))
+            for item in batch.items
+            if item.item_type == "node" and item.action == "update"
         )
+        if nid is not None
+    ]
+    if update_ids:
+        existing = await get_nodes_by_ids(
+            session, node_ids=update_ids, status=None, include_deleted=False
+        )
+        existing_ids = {node.id for node in existing}
+        missing = [str(nid) for nid in update_ids if nid not in existing_ids]
+        if missing:
+            raise PayloadValidationError(
+                f"审批目标节点不存在或已删除: {missing}"
+            )
 
-    # 2. 遍历 items 执行写入
+    # 1. 遍历 items 执行写入
     all_conflict_hints: list[dict[str, Any]] = []
+    dirty_nodes: list[Any] = []
 
     # 冲突检测批量向量化：所有新建节点的查询文本一次性 embed（prompt_name="query"，
     # 与 VectorSearcher.search 语义一致），避免每节点各 embed 一次（2N → 2）。
     # 查询文本用 build_embed_text，与 conflict.detect_conflicts 内部构造一致。
     # auto_process_batch 已预计算时复用，此处跳过内部重新 embed。
-    create_items = [
-        it
-        for it in batch.items
-        if it.item_type == "node" and it.action == "create"
-    ]
+    create_items = iter_created_node_items(batch)
     if conflict_query_vectors is None:
-        # FIX-12：复用 _build_conflict_query_vectors（与 auto_process_batch 同一实现），
-        # 消除瘦身轮遗留的内联重复。
+        # 复用 _build_conflict_query_vectors（与 auto_process_batch 同一实现）。
         conflict_query_vectors = await _build_conflict_query_vectors(
             embedding_client, create_items
         )
@@ -160,7 +178,7 @@ async def review_approve(
             )
 
         elif item.item_type == "node" and item.action == "update":
-            node = await _execute_node_update(
+            node, vector_dirty = await _execute_node_update(
                 session,
                 graph_store=graph_store,
                 embedding_client=embedding_client,
@@ -168,6 +186,8 @@ async def review_approve(
                 actor=reviewed_by,
             )
             item.target_id = node.id
+            if vector_dirty:
+                dirty_nodes.append(node)
 
         elif item.item_type == "edge" and item.action == "create":
             await _execute_edge_create(
@@ -179,14 +199,35 @@ async def review_approve(
             )
             # 边无 target_id，留空
 
-    # 2.1 新建节点向量化延迟到后台异步执行：facet 向量（node_embedding）暂缺
-    # （FIX-08：content_vector 列已废弃，检索走 node_embedding，缺向量节点自动
-    # 排除），审批提交后由调用方经 start_embed_nodes_task 入队，复用 reindex
-    # worker 补向量。此处不再同步 embed，避免大批次审批阻塞 MCP 调用超时。
-    # 调用方从 batch.items（node+create 项的 target_id）即可取得新建节点 id。
+    # 2. 新建节点向量化延迟到后台异步执行（node_embedding 暂缺，缺向量节点
+    # 检索时自动排除）：由调用方经 start_embed_nodes_task 入队，复用 reindex
+    # worker 补向量，避免大批次审批阻塞 MCP 调用超时。
+    # update 则为「一次 embed 覆盖整批」：语义是覆盖已有向量，必须在事务内完成。
+    if dirty_nodes:
+        await regenerate_node_vectors_batch(
+            session, nodes=dirty_nodes, embedding_client=embedding_client
+        )
 
     # 3. 合并 conflict_hint
     merged_conflict_hint = _merge_conflict_hints(all_conflict_hints)
+    # review_approve 只对新建节点做冲突检测；内容型 update 未检测，必须显式标注，
+    # 避免回执 has_conflict=false 被误读为「已查过」。
+    has_content_update = any(
+        item.item_type == "node"
+        and item.action == "update"
+        and any(
+            key in (item.payload or {})
+            for key in ("title", "content", "properties", "properties_patch")
+        )
+        for item in batch.items
+    )
+    if precomputed_checked_updates is not None:
+        # auto_process_batch 已检测过 update 冲突；不要用空结果覆盖。
+        merged_conflict_hint["conflict_checked"] = True
+        merged_conflict_hint["checked_updates"] = precomputed_checked_updates
+    else:
+        merged_conflict_hint["conflict_checked"] = not has_content_update
+        merged_conflict_hint["checked_updates"] = 0
     batch.conflict_hint = merged_conflict_hint
 
     # 4. 更新批次状态
@@ -235,15 +276,9 @@ async def review_reject(
 
     不 commit。
     """
-    batch = await get_batch_detail(session, batch_id)
+    batch = await get_pending_batch(session, batch_id, verb="审批拒绝")
 
-    # 1. 状态校验
-    if batch.status != STATUS_PENDING_REVIEW:
-        raise BatchStatusError(
-            f"批次状态不允许审批拒绝: 当前={batch.status}, 期望={STATUS_PENDING_REVIEW}"
-        )
-
-    # 2. 更新批次状态
+    # 1. 更新批次状态
     batch.status = STATUS_REJECTED
     batch.reviewed_by = reviewed_by
     batch.reviewed_at = datetime.now(timezone.utc)
@@ -306,12 +341,33 @@ async def _execute_node_update(
     item: ApprovalItem,
     actor: str,
 ) -> Any:
-    """执行 node + update：调用 update_node 更新字段并版本递增。"""
+    """执行 node + update：payload 含 project_id 时走归属变更（set_node_project），
+    否则走内容更新（update_node，版本递增）。
+
+    返回 `(node, vector_dirty)`：vector_dirty 表示 title/content/properties 实际变更，
+    由调用方在批次循环结束后统一批量重算向量（避免每节点一次 embedding HTTP）。
+    """
     payload = item.payload
     node_id = _to_uuid(payload["node_id"])
     # node+update 的 node_id 为必填项（提交时已校验），解析必成功
     assert node_id is not None
-    return await update_node(
+    if "project_id" in payload:
+        node = await set_node_project(
+            session,
+            graph_store=graph_store,
+            node_id=node_id,
+            project_id=_to_uuid(payload["project_id"]),
+            actor=actor,
+        )
+        return node, False
+
+    before = await get_node(session, node_id)
+    # 注意：update_node 内部 get_node 与这里命中同一 identity map，返回同一 ORM
+    # 实例；必须在调用前拷贝标量快照，否则更新后比较恒为相等（向量永不重算）。
+    before_title = before.title
+    before_content = before.content
+    before_properties = dict(before.properties or {})
+    node = await update_node(
         session,
         graph_store=graph_store,
         embedding_client=embedding_client,
@@ -321,9 +377,19 @@ async def _execute_node_update(
         properties=payload.get("properties"),
         tags=payload.get("tags"),
         source=payload.get("source"),
+        tags_add=payload.get("tags_add"),
+        tags_remove=payload.get("tags_remove"),
+        properties_patch=payload.get("properties_patch"),
+        expected_version=payload.get("base_version"),
         actor=actor,
-        regenerate_vector=True,
+        regenerate_vector=False,
     )
+    vector_dirty = (
+        node.title != before_title
+        or node.content != before_content
+        or (node.properties or {}) != before_properties
+    )
+    return node, vector_dirty
 
 
 async def _execute_edge_create(

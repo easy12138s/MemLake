@@ -1,4 +1,4 @@
-"""图统计与规则建边服务（ENH-01 能力内核）。
+"""图统计与规则建边服务。
 
 职责：
 - get_graph_stats：节点/边按 type、system 维度聚合（经 AGE Cypher，遵循 age_store
@@ -20,6 +20,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from mem_lake.errors import UserInputError
 from mem_lake.knowledge.age_store import AGEGraphStore
 from mem_lake.knowledge.models import KnowledgeNode
 from mem_lake.search.filters import node_active_approved
@@ -287,7 +288,7 @@ async def build_rule_edge_items(
     幂等：跳过图中已存在的 references 边（(from_id, to_id) 已在图则不重复产出）。
     """
     if rule not in ALLOWED_RULES:
-        raise ValueError(f"未知规则: {rule}，合法规则: {sorted(ALLOWED_RULES)}")
+        raise UserInputError(f"未知规则: {rule}，合法规则: {sorted(ALLOWED_RULES)}")
 
     snippets = await _load_project_nodes(session, "CodeSnippet", project_id)
     requirements = await _load_project_nodes(session, "Requirement", project_id)

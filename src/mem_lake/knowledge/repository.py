@@ -23,13 +23,14 @@ import re
 import uuid
 from typing import Any
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import ColumnElement, Select, delete, func, or_, select, text
 from sqlalchemy import update as sa_update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mem_lake.audit.service import write_audit_log
 from mem_lake.embedding.client import EmbeddingClient
+from mem_lake.errors import UserInputError
 from mem_lake.knowledge.embed import build_embed_facets
 from mem_lake.knowledge.graph_store import GraphStore
 from mem_lake.knowledge.models import (
@@ -44,11 +45,15 @@ from mem_lake.knowledge.schema import (
     validate_edge_type,
     validate_node,
 )
-from mem_lake.search.filters import node_active_approved
+from mem_lake.search.filters import FilterSpec, compile_sqlalchemy, node_active_approved
 
 
 class NodeNotFoundError(Exception):
     """节点不存在或已软删除时抛出。"""
+
+
+class VersionConflictError(Exception):
+    """乐观版本校验失败：提交时版本与执行时版本不一致。"""
 
 
 def _graph_props(node: KnowledgeNode) -> dict[str, Any]:
@@ -72,20 +77,20 @@ async def _node_write_audit_detail(
 ) -> dict[str, Any]:
     """构造节点创建审计 detail（create_node 与 batch_insert_requirements 共用）。
 
-    FIX-08：vector_generated 判定基于 NodeEmbedding 记录存在性（content_vector
-    列废弃，检索主路径走 node_embedding），而非 content_vector 判空。
+    vector_generated 判定基于 NodeEmbedding 记录存在性（检索主路径走
+    node_embedding），而非列判空。
     """
     return {
         "node_type": node.type,
         "title": node.title,
         "version": node.version,
-        "vector_generated": await _node_has_embedding(session, node.id),
+        "vector_generated": await node_has_embedding(session, node.id),
         "system_id": str(node.system_id) if node.system_id else None,
     }
 
 
-async def _node_has_embedding(session: AsyncSession, node_id: uuid.UUID) -> bool:
-    """判断节点是否已有 facet 向量记录（FIX-08：替代 content_vector 判空）。"""
+async def node_has_embedding(session: AsyncSession, node_id: uuid.UUID) -> bool:
+    """判断节点是否已有 facet 向量记录（以记录存在性判定；审计详情与可视化详情页共用）。"""
     result = await session.execute(
         select(NodeEmbedding.id).where(NodeEmbedding.node_id == node_id).limit(1)
     )
@@ -125,13 +130,12 @@ async def create_node(
 
     不 commit，由调用方控制事务。
 
-    注（FIX-08）：不再向 knowledge_node.content_vector 写主向量——检索主路径走
-    node_embedding 多向量，content_vector 列废弃。此处仅写 facet 向量，避免为
-    无用途列多算一次 content embed。
+    注：不写 knowledge_node.content_vector（列已废弃）——检索主路径走
+    node_embedding 多向量，此处仅写 facet 向量。
     """
     validate_node(node_type, properties)
 
-    # ---- system / project 归属强约束（FIX-17：schema.validate_attribution 单一实现）----
+    # ---- system / project 归属强约束（schema.validate_attribution 单一实现）----
     validate_attribution(node_type, system_id=system_id, project_id=project_id)
 
     requirement_key = None
@@ -160,8 +164,7 @@ async def create_node(
     await session.flush()  # 触发 server_default 生成 id 与 created_at
 
     # 多向量 facet 写入（32k 适配 D）：generate_vector 必须提供 embedding_client 才可写。
-    # FIX-08：content_vector 停写，单主向量 embed 一并消除，仅写 facet 多向量；
-    # generate_vector=True 但缺 client 仍抛错（facet 向量写入依赖 client）。
+    # generate_vector=True 但缺 client 抛错（facet 向量写入依赖 client）。
     if generate_vector:
         if embedding_client is None:
             raise ValueError(
@@ -238,7 +241,7 @@ async def _write_facets_batch(
     node_meta: list[tuple[uuid.UUID, str, str, str, dict[str, Any]]],
     embedding_client: EmbeddingClient,
 ) -> int:
-    """批量写入多向量 facet（FIX-25 单一实现，三调用点复用）。
+    """批量写入多向量 facet（create_node/update_node/batch 系列共用实现）。
 
     node_meta 每项为 (node_id, node_type, title, content, properties)。所有节点的
     所有 facet 文本一次批量 embed（减少 HTTP 往返），写回 node_embedding 表，
@@ -247,18 +250,25 @@ async def _write_facets_batch(
     """
     all_texts: list[str] = []
     meta: list[tuple[uuid.UUID, str]] = []  # (node_id, facet_name)
+    all_node_ids = {row[0] for row in node_meta}
     for node_id, node_type, title, content, props in node_meta:
         facets = build_embed_facets(node_type, title, content, props)
         for fname, ftext in facets.items():
             all_texts.append(ftext)
             meta.append((node_id, fname))
+
+    # 无 facet 的节点也必须清掉旧向量（内容被清空后旧向量不应继续召回）。
     if not all_texts:
+        if all_node_ids:
+            await session.execute(
+                delete(NodeEmbedding).where(NodeEmbedding.node_id.in_(all_node_ids))
+            )
         return 0
+
     vectors = await embedding_client.embed(all_texts)
     # 幂等：先按节点批量删旧行，再插入新行
-    node_ids = [m[0] for m in meta]
     await session.execute(
-        delete(NodeEmbedding).where(NodeEmbedding.node_id.in_(node_ids))
+        delete(NodeEmbedding).where(NodeEmbedding.node_id.in_(all_node_ids))
     )
     for (node_id, fname), vec in zip(meta, vectors):
         session.add(
@@ -283,8 +293,8 @@ async def _store_facet_vectors(
 ) -> int:
     """写入单个节点的多向量 facet（32k 适配 D）。
 
-    FIX-25：收敛为 _write_facets_batch 的单元素调用（create_node/update_node 复用
-    同一实现），保持幂等（先清后写）。返回写入的 facet 行数（0 表示空节点不写）。
+    _write_facets_batch 的单节点封装（幂等：先清后写）。
+    返回写入的 facet 行数（0 表示空节点不写）。
     """
     return await _write_facets_batch(
         session,
@@ -297,20 +307,103 @@ async def get_node(
     session: AsyncSession,
     node_id: uuid.UUID,
     include_deleted: bool = False,
+    *,
+    for_update: bool = False,
 ) -> KnowledgeNode:
     """按 id 查询节点。
 
     默认排除软删除节点（is_deleted=False）。include_deleted=True 返回含已删除。
+    for_update=True 时加行锁（乐观版本校验/读改写场景，防并发静默覆盖）。
     不存在或已删除（且 include_deleted=False）抛 NodeNotFoundError。
     """
     stmt = select(KnowledgeNode).where(KnowledgeNode.id == node_id)
     if not include_deleted:
         stmt = stmt.where(KnowledgeNode.is_deleted == False)  # noqa: E712
+    if for_update:
+        stmt = stmt.with_for_update()
     result = await session.execute(stmt)
     node = result.scalar_one_or_none()
     if node is None:
         raise NodeNotFoundError(f"节点不存在或已删除: {node_id}")
     return node
+
+
+async def delete_node_embeddings(
+    session: AsyncSession, *, node_ids: list[uuid.UUID]
+) -> int:
+    """删除指定节点的全部 facet 向量（不 commit）。
+
+    用于“内容已更新、向量稍后异步补”的场景：先清掉旧向量，避免后台任务
+    未完成/失败期间旧语义向量继续参与检索排序。
+    """
+    if not node_ids:
+        return 0
+    result = await session.execute(
+        delete(NodeEmbedding).where(NodeEmbedding.node_id.in_(node_ids))
+    )
+    return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+
+async def get_node_ids_with_vectors(
+    session: AsyncSession,
+    node_ids: list[uuid.UUID],
+) -> set[uuid.UUID]:
+    """返回给定节点中已有 node_embedding 向量的 node_id 集合。
+
+    检索出参用它标记 vector_ready：新建节点在后台补向量完成前会返回 False，
+    避免调用方把「全文命中但无向量」误判为检索质量下降。
+    """
+    if not node_ids:
+        return set()
+    stmt = (
+        select(NodeEmbedding.node_id)
+        .where(NodeEmbedding.node_id.in_(node_ids))
+        .distinct()
+    )
+    result = await session.execute(stmt)
+    return set(result.scalars().all())
+
+
+async def find_requirements_by_refs(
+    session: AsyncSession,
+    refs: list[str],
+) -> list[KnowledgeNode]:
+    """批量按 requirement_key 或 properties.external_id 查 Requirement。"""
+    if not refs:
+        return []
+    stmt = select(KnowledgeNode).where(
+        KnowledgeNode.type == "Requirement",
+        KnowledgeNode.status == "approved",
+        KnowledgeNode.is_deleted == False,  # noqa: E712
+        or_(
+            KnowledgeNode.requirement_key.in_(refs),
+            KnowledgeNode.properties["external_id"].astext.in_(refs),
+        ),
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def find_requirements_by_ref(
+    session: AsyncSession,
+    ref: str,
+) -> list[KnowledgeNode]:
+    """按 requirement_key 或 properties.external_id 查 Requirement（approved/未删）。
+
+    返回列表而非单值：external_id 未做唯一约束，跨 system 可能重名；
+    调用方须在 len>1 时报歧义，提示改用 UUID。
+    """
+    stmt = select(KnowledgeNode).where(
+        KnowledgeNode.type == "Requirement",
+        KnowledgeNode.status == "approved",
+        KnowledgeNode.is_deleted == False,  # noqa: E712
+        or_(
+            KnowledgeNode.requirement_key == ref,
+            KnowledgeNode.properties["external_id"].astext == ref,
+        ),
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
 
 
 async def get_nodes_by_ids(
@@ -335,6 +428,68 @@ async def get_nodes_by_ids(
     return list(result.scalars().all())
 
 
+def merge_update_values(
+    node: KnowledgeNode,
+    *,
+    properties: dict[str, Any] | None = None,
+    tags: list[str] | None = None,
+    tags_add: list[str] | None = None,
+    tags_remove: list[str] | None = None,
+    properties_patch: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, list[str] | None]:
+    """把全量/增量更新参数合并为 (properties, tags)；None 表示不更新该字段。
+
+    `properties`（整体替换）与 `properties_patch`（基于当前值合并）互斥。
+    tags_add/tags_remove 以当前 tags 为基线做增删，幂等。
+    """
+    if properties is not None and properties_patch is not None:
+        raise UserInputError("properties 与 properties_patch 互斥，请只提供一种")
+
+    merged_properties: dict[str, Any] | None = None
+    if properties_patch is not None:
+        merged_properties = dict(node.properties or {})
+        merged_properties.update(properties_patch)
+    elif properties is not None:
+        merged_properties = properties
+
+    merged_tags: list[str] | None = None
+    if tags is not None:
+        merged_tags = list(tags)
+    elif tags_add is not None or tags_remove is not None:
+        merged_tags = list(node.tags or [])
+        for tag in tags_add or []:
+            if tag not in merged_tags:
+                merged_tags.append(tag)
+        remove = set(tags_remove or [])
+        if remove:
+            merged_tags = [tag for tag in merged_tags if tag not in remove]
+
+    return merged_properties, merged_tags
+
+
+async def regenerate_node_vectors_batch(
+    session: AsyncSession,
+    *,
+    nodes: list[KnowledgeNode],
+    embedding_client: EmbeddingClient,
+) -> int:
+    """批量重算节点 facet 向量（一次 embed，审批批量 update 用）。
+
+    与 create 路径（后台入队补向量）不同：审批事务内直接写回，避免审批返回后
+    出现向量窗口；50 个节点也只产生 1 次 embedding HTTP。不 commit。
+    """
+    if not nodes:
+        return 0
+    return await _write_facets_batch(
+        session,
+        node_meta=[
+            (node.id, node.type, node.title, node.content, node.properties or {})
+            for node in nodes
+        ],
+        embedding_client=embedding_client,
+    )
+
+
 async def update_node(
     session: AsyncSession,
     *,
@@ -346,6 +501,10 @@ async def update_node(
     properties: dict[str, Any] | None = None,
     tags: list[str] | None = None,
     source: dict[str, Any] | None = None,
+    tags_add: list[str] | None = None,
+    tags_remove: list[str] | None = None,
+    properties_patch: dict[str, Any] | None = None,
+    expected_version: int | None = None,
     actor: str,
     regenerate_vector: bool = True,
 ) -> KnowledgeNode:
@@ -355,13 +514,32 @@ async def update_node(
     - 不允许修改 type 字段（节点类型不可变更），调用方需重新创建新节点
     - title/content/properties 任一更新且 regenerate_vector=True：重新生成 facet
       向量（facet 文本含属性段，属性变更同样影响向量）
-    - properties 整体替换（不深度合并，调用方负责合并逻辑）
+    - properties 为整体替换；properties_patch 基于执行时节点值合并；tags_add/tags_remove
+      以执行时 tags 为基线增删。两者互斥
+    - 合并结果与当前值相同视为 no-op：不写 changes、不递增版本、不重算向量
+    - 提供 expected_version 时做乐观并发校验，不一致抛 VersionConflictError
     - 版本号 +1
     - 审计日志记录变更前后关键字段
 
     不存在抛 NodeNotFoundError。不 commit。
     """
-    node = await get_node(session, node_id)
+    node = await get_node(
+        session, node_id, for_update=expected_version is not None
+    )
+    if expected_version is not None and node.version != expected_version:
+        raise VersionConflictError(
+            f"节点 {node_id} 版本冲突：期望 {expected_version}，当前 {node.version}，"
+            "请重新读取后重试"
+        )
+
+    merged_properties, merged_tags = merge_update_values(
+        node,
+        properties=properties,
+        tags=tags,
+        tags_add=tags_add,
+        tags_remove=tags_remove,
+        properties_patch=properties_patch,
+    )
 
     changes: dict[str, Any] = {}
     if title is not None and title != node.title:
@@ -370,14 +548,14 @@ async def update_node(
     if content is not None and content != node.content:
         changes["content"] = {"from": node.content[:200], "to": content[:200]}
         node.content = content
-    if properties is not None:
+    if merged_properties is not None and merged_properties != node.properties:
         # 更新前重新校验必填字段（防止 properties 缺失关键字段）
-        validate_node(node.type, properties)
+        validate_node(node.type, merged_properties)
         changes["properties"] = "updated"
-        node.properties = properties
-    if tags is not None:
-        changes["tags"] = {"from": node.tags, "to": tags}
-        node.tags = tags
+        node.properties = merged_properties
+    if merged_tags is not None and merged_tags != node.tags:
+        changes["tags"] = {"from": node.tags, "to": merged_tags}
+        node.tags = merged_tags
     if source is not None:
         changes["source"] = "updated"
         node.source = source
@@ -389,7 +567,6 @@ async def update_node(
     node.version += 1
 
     # 标题/正文/属性任一变更时重生成 facet 向量（embed 输入含属性段，属性变更影响向量）。
-    # FIX-08：content_vector 停写，单主向量 embed 一并消除，仅重算 facet 多向量。
     if regenerate_vector and any(
         k in changes for k in ("title", "content", "properties")
     ):
@@ -427,6 +604,55 @@ async def update_node(
             "node_type": node.type,
             "version": node.version,
             "changes": changes,
+        },
+    )
+
+    return node
+
+
+async def set_node_project(
+    session: AsyncSession,
+    *,
+    graph_store: GraphStore,
+    node_id: uuid.UUID,
+    project_id: uuid.UUID | None,
+    actor: str,
+) -> KnowledgeNode:
+    """变更节点 project 归属（悬浮 ↔ 项目绑定，ISSUE-15 一等仓储操作）。
+
+    - project_id=None 解绑回悬浮；已是目标归属幂等直返（不递增版本）
+    - system_id 不变（跨 system 搬迁是另一操作）
+    - 版本 +1 + 审计（记新旧归属）；不重算向量（facet 文本不含 project_id）；
+      AGE 图属性 SET/REMOVE 同事务同步
+    不存在抛 NodeNotFoundError。不 commit。
+    """
+    node = await get_node(session, node_id)
+    if node.project_id == project_id:
+        return node
+
+    old_project_id = node.project_id
+    node.project_id = project_id
+    node.version += 1
+
+    await graph_store.sync_node_project_id(session, node.id, project_id)
+    await session.flush()
+
+    await write_audit_log(
+        session,
+        actor=actor,
+        action="update",
+        target_type="node",
+        target_id=node.id,
+        project_id=project_id,
+        detail={
+            "node_type": node.type,
+            "version": node.version,
+            "changes": {
+                "project_id": {
+                    "from": str(old_project_id) if old_project_id else None,
+                    "to": str(project_id) if project_id else None,
+                }
+            },
         },
     )
 
@@ -477,28 +703,42 @@ async def add_edge(
     )
 
 
+def _apply_status_filter(
+    stmt: Select, status: str | None
+) -> Select:
+    """status 过滤（list/count_nodes_by_project 共用口径，防两处漂移）。
+
+    status=None 返回所有节点（含 archived），不过滤状态与软删除；
+    status=approved 追加排除软删除。
+    """
+    if status is not None:
+        stmt = stmt.where(KnowledgeNode.status == status)
+        if status == "approved":
+            stmt = stmt.where(KnowledgeNode.is_deleted == False)  # noqa: E712
+    return stmt
+
+
 async def list_nodes_by_project(
     session: AsyncSession,
     *,
-    project_id: uuid.UUID,
+    project_id: uuid.UUID | None,
     node_type: str | None = None,
     status: str | None = "approved",
     limit: int = 100,
     offset: int = 0,
     order_by: str | None = None,
 ) -> list[KnowledgeNode]:
-    """按项目列出节点（支持类型与状态过滤，分页）。
+    """按可选项目范围列出节点（支持类型与状态过滤、分页）。
 
-    过滤规则：
+    project_id=None 表示不添加项目过滤，供全库重嵌使用；项目节点与悬浮需求
+    自然走同一查询。过滤规则：
     - status="approved"（默认）：仅返回 approved 且未软删除的节点
     - status="archived"：仅返回 archived 节点（is_deleted 隐含 True）
     - status=None：返回所有节点（含 archived），不过滤状态与软删除
     """
-    stmt = select(KnowledgeNode).where(KnowledgeNode.project_id == project_id)
-    if status is not None:
-        stmt = stmt.where(KnowledgeNode.status == status)
-        if status == "approved":
-            stmt = stmt.where(KnowledgeNode.is_deleted == False)  # noqa: E712
+    stmt = _apply_status_filter(select(KnowledgeNode), status)
+    if project_id is not None:
+        stmt = stmt.where(KnowledgeNode.project_id == project_id)
     if node_type is not None:
         stmt = stmt.where(KnowledgeNode.type == node_type)
 
@@ -512,23 +752,93 @@ async def list_nodes_by_project(
     return list(result.scalars().all())
 
 
+async def list_requirements(
+    session: AsyncSession,
+    *,
+    project_id: uuid.UUID | None = None,
+    system_id: uuid.UUID | None = None,
+    module: str | None = None,
+    source_doc_prefix: str | None = None,
+    requirement_key: str | None = None,
+    external_id: str | None = None,
+    tags: tuple[str, ...] | None = None,
+    tags_op: str = "all",
+    limit: int = 50,
+    offset: int = 0,
+    fields: tuple[str, ...] | None = None,
+) -> tuple[list[KnowledgeNode], int]:
+    """清单式枚举 Requirement（分页 + 属性过滤），返回 (rows, total)。
+
+    消「清单类任务只能靠检索试探取并集」的无效调用：
+    - project_id / system_id 双维度过滤（均不传由调用方做 Key scope 兜底；
+      悬浮需求 project 为空，system 维度可枚举全系统需求）
+    - module 精确 / source_doc 前缀（properties JSONB）——「列出 V2.15 批次
+      全部需求」用 source_doc_prefix 一次圈定
+    - tags 复用 FilterSpec 的 AND/OR 过滤语义
+    - total 为命中总数（count 查询，非本页条数）
+    排序：requirement_key 升序 NULLS LAST → created_at 升序（稳定分页序）。
+    """
+    clauses: list[ColumnElement[bool]] = [
+        KnowledgeNode.type == "Requirement",
+        KnowledgeNode.status == "approved",
+        KnowledgeNode.is_deleted == False,  # noqa: E712
+    ]
+    if project_id is not None:
+        clauses.append(KnowledgeNode.project_id == project_id)
+    if system_id is not None:
+        clauses.append(KnowledgeNode.system_id == system_id)
+    if module is not None:
+        clauses.append(KnowledgeNode.properties["module"].astext == module)
+    if source_doc_prefix is not None:
+        clauses.append(
+            KnowledgeNode.properties["source_doc"].astext.like(source_doc_prefix + "%")
+        )
+    if requirement_key is not None:
+        # requirement_key 直查（已知唯一 ID 免翻分页）
+        clauses.append(KnowledgeNode.requirement_key == requirement_key)
+    if external_id is not None:
+        # Jira/ADO 原始需求号（properties.external_id）
+        clauses.append(KnowledgeNode.properties["external_id"].astext == external_id)
+    if tags:
+        # 复用 FilterSpec 的 tags AND/OR 编译（其自带 status/is_deleted 子句与
+        # 上方 clauses 重复但语义一致，无害）
+        clauses.extend(
+            compile_sqlalchemy(FilterSpec(tags=tuple(tags), tags_op=tags_op))
+        )
+
+    total = (
+        await session.execute(select(func.count()).select_from(KnowledgeNode).where(*clauses))
+    ).scalar_one()
+
+    # fields 仅作签名透传——SQL 层不做列投影
+    #（scalars() 会把多列 Row 坍缩为首列），出参裁剪由工具层按 fields 过滤
+    stmt = (
+        select(KnowledgeNode)
+        .where(*clauses)
+        .order_by(
+            KnowledgeNode.requirement_key.asc().nullslast(),
+            KnowledgeNode.created_at.asc(),
+        )
+        .limit(limit)
+        .offset(offset)
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return list(rows), int(total)
+
+
 async def count_nodes_by_project(
     session: AsyncSession,
     *,
-    project_id: uuid.UUID,
+    project_id: uuid.UUID | None,
     status: str | None = "approved",
 ) -> int:
-    """统计项目内节点数（与 list_nodes_by_project 同过滤规则）。
+    """统计可选项目范围内节点数（与 list_nodes_by_project 同过滤规则）。
 
-    供 reindex 后台任务预估总量、驱动进度展示。
+    project_id=None 表示全库。供 reindex 后台任务预估总量、驱动进度展示。
     """
-    stmt = select(func.count()).select_from(KnowledgeNode).where(
-        KnowledgeNode.project_id == project_id
-    )
-    if status is not None:
-        stmt = stmt.where(KnowledgeNode.status == status)
-        if status == "approved":
-            stmt = stmt.where(KnowledgeNode.is_deleted == False)  # noqa: E712
+    stmt = _apply_status_filter(select(func.count()).select_from(KnowledgeNode), status)
+    if project_id is not None:
+        stmt = stmt.where(KnowledgeNode.project_id == project_id)
     result = await session.execute(stmt)
     return int(result.scalar() or 0)
 
@@ -542,14 +852,12 @@ async def batch_regenerate_vectors(
 ) -> int:
     """批量重新生成节点 facet 向量（不 commit，由调用方事务控制）。
 
-    FIX-08：content_vector 停写，仅重算多向量 facet（node_embedding）。汇集所有
-    节点所有 facet 文本，一次批量 embed（相比逐节点 embed_one 大幅减少 HTTP 往返），
-    供 reindex 后台任务使用。
+    汇集所有节点所有 facet 文本，一次批量 embed（相比逐节点 embed_one 大幅减少
+    HTTP 往返），供 reindex 后台任务使用。
     """
     if not nodes:
         return 0
-    # FIX-25：收敛到 _write_facets_batch 单一实现（汇集所有节点所有 facet 文本一次
-    # 批量 embed，幂等写回），与 create_node/update_node/batch_insert_requirements 复用。
+    # 收敛到 _write_facets_batch 单一实现（批量 embed、幂等写回）。
     await _write_facets_batch(
         session,
         node_meta=[
@@ -590,7 +898,7 @@ async def batch_insert_requirements(
     - session.add_all + flush 落 PG，同步 AGE 图节点与审计日志
     - 返回 {"created": len(nodes)}
 
-    FIX-08：content_vector 停写，单主向量 embed 一并消除，仅写 facet 多向量。
+    仅写 facet 多向量。
     """
     if not nodes:
         return {"created": 0}
@@ -607,7 +915,7 @@ async def batch_insert_requirements(
     await session.flush()  # 触发 server_default 生成 id 与 created_at
 
     # 写 facet 行：节点 id 需在 flush 后解析，故在 flush 之后汇总 node_meta 并收敛到
-    # _write_facets_batch（FIX-25：与 create_node/update_node/batch_regenerate_vectors 复用）。
+    # _write_facets_batch（与 create_node/update_node/batch_regenerate_vectors 复用）。
     if embedding_client:
         await _write_facets_batch(
             session,
@@ -691,8 +999,34 @@ async def list_project_profiles(
     return list(result.scalars().all())
 
 
+async def list_project_ids_with_profile(
+    session: AsyncSession,
+    *,
+    project_ids: list[uuid.UUID],
+) -> set[uuid.UUID]:
+    """返回「已有 approved ProjectProfile 画像」的项目 ID 集合。
+
+    与 list_project_profiles 的关键区别：按 project_id 去重（每个项目只算一次），
+    不受「同一项目多份画像」影响。建档工具允许同项目存在多份画像，而
+    list_project_profiles 的 LIMIT 是**全局**的（按 created_at 倒序取前 N 行），
+    某项目画像过多时会把其他项目的画像挤出结果集——用后者做「是否已建档」的
+    存在性判定会误判为「尚未建档」。
+    """
+    if not project_ids:
+        return set()
+    stmt = (
+        select(KnowledgeNode.project_id)
+        .where(KnowledgeNode.type == "ProjectProfile")
+        .where(*node_active_approved())
+        .where(KnowledgeNode.project_id.in_(project_ids))
+        .distinct()
+    )
+    result = await session.execute(stmt)
+    return {pid for pid in result.scalars().all() if pid is not None}
+
+
 # ============================================================================
-# System / SystemProject 域 repository（FIX-26：OR 操作收口于本层）
+# System / SystemProject 域 repository（set/add/remove 归属操作收口于本层）
 # ============================================================================
 
 
@@ -701,9 +1035,10 @@ async def create_system(
     *,
     name: str,
     description: str = "",
+    code: str | None = None,
 ) -> System:
     """创建 System 域（不 commit，由调用方事务控制）。"""
-    sys_obj = System(name=name, description=description)
+    sys_obj = System(name=name, description=description, code=code)
     session.add(sys_obj)
     await session.flush()
     return sys_obj
@@ -734,16 +1069,176 @@ async def get_system_by_code(session: AsyncSession, code: str) -> System | None:
     return result.scalar_one_or_none()
 
 
-async def count_system_projects(
-    session: AsyncSession, *, system_id: uuid.UUID
-) -> int:
-    """统计某 System 下绑定的项目数。"""
+async def get_system_ids_by_project(
+    session: AsyncSession, *, project_id: uuid.UUID
+) -> list[uuid.UUID]:
+    """反查 project 归属的全部 system 域 ID（用于跨 project 冲突候选域展开）。"""
     result = await session.execute(
-        select(func.count())
-        .select_from(SystemProject)
-        .where(SystemProject.system_id == system_id)
+        select(SystemProject.system_id).where(SystemProject.project_id == project_id)
     )
+    return list(result.scalars().all())
+
+
+async def get_system_ids_by_projects(
+    session: AsyncSession, *, project_ids: list[uuid.UUID]
+) -> set[uuid.UUID]:
+    """批量反查多个 project 归属的 system 域 ID 集合（鉴权允许集展开用）。"""
+    if not project_ids:
+        return set()
+    result = await session.execute(
+        select(SystemProject.system_id).where(
+            SystemProject.project_id.in_(project_ids)
+        )
+    )
+    return set(result.scalars().all())
+
+
+async def get_system_projects_map(
+    session: AsyncSession, *, system_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, list[uuid.UUID]]:
+    """一次查询多个 system 的项目映射（管理列表用，替代逐 system N+1）。"""
+    if not system_ids:
+        return {}
+    result = await session.execute(
+        select(SystemProject.system_id, SystemProject.project_id).where(
+            SystemProject.system_id.in_(system_ids)
+        )
+    )
+    mapping: dict[uuid.UUID, list[uuid.UUID]] = {}
+    for system_id, project_id in result.all():
+        mapping.setdefault(system_id, []).append(project_id)
+    return mapping
+
+
+async def get_project_systems_map(
+    session: AsyncSession, *, project_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, list[tuple[uuid.UUID, str, str | None]]]:
+    """一次批量返回 project → system 列表（system_id/name/code）。
+
+    数据源是 system_project + system。一个项目可挂多个 system，因此值为列表；
+    未挂载项目不出现在返回字典中（调用方按空列表处理）。
+    供 get_project_info(include_system_meta=true) 与第三方面板精确分组使用。
+    """
+    if not project_ids:
+        return {}
+    result = await session.execute(
+        select(
+            SystemProject.project_id,
+            System.id,
+            System.name,
+            System.code,
+        )
+        .join(System, System.id == SystemProject.system_id)
+        .where(SystemProject.project_id.in_(project_ids))
+        .order_by(System.name, System.id)
+    )
+    mapping: dict[uuid.UUID, list[tuple[uuid.UUID, str, str | None]]] = {}
+    for project_id, system_id, name, code in result.all():
+        mapping.setdefault(project_id, []).append((system_id, name, code))
+    return mapping
+
+
+async def count_nodes_by_status(session: AsyncSession) -> dict[str, int]:
+    """知识节点按状态计数（排除软删除；可视化总览用，只读）。"""
+    result = await session.execute(
+        select(KnowledgeNode.status, func.count())
+        .where(KnowledgeNode.is_deleted == False)  # noqa: E712
+        .group_by(KnowledgeNode.status)
+    )
+    return {status: int(cnt) for status, cnt in result.all()}
+
+
+async def count_system_mounts(session: AsyncSession) -> int:
+    """system_project 挂载记录总数（可视化总览用，只读）。"""
+    result = await session.execute(select(func.count()).select_from(SystemProject))
     return int(result.scalar() or 0)
+
+
+async def list_embedded_node_ids(
+    session: AsyncSession, *, node_ids: list[uuid.UUID]
+) -> set[uuid.UUID]:
+    """批量返回已有 facet 向量记录的节点 id（可视化图页 vector_ready 标记用）。"""
+    if not node_ids:
+        return set()
+    result = await session.execute(
+        select(NodeEmbedding.node_id).where(NodeEmbedding.node_id.in_(node_ids))
+    )
+    return {row[0] for row in result.all()}
+
+
+async def list_graph_nodes(
+    session: AsyncSession,
+    *,
+    system_id: uuid.UUID | None = None,
+    project_id: uuid.UUID | None = None,
+    node_types: tuple[str, ...] | None = None,
+    status: str | None = "approved",
+    q: str | None = None,
+    limit: int = 500,
+    offset: int = 0,
+) -> tuple[list[KnowledgeNode], int]:
+    """图可视化节点页查询（可视化控制台 /api/graph 数据源，只读）。
+
+    - 复用 FilterSpec 编译（node_types 白名单校验随其 __post_init__ 抛错）
+    - status 口径（archived 即软删除标记，两键等价）：approved（默认，不含
+      软删除）/ archived（exclude_deleted=False）/ None（全部状态含软删除）
+    - q：title / requirement_key ILIKE 模糊匹配
+    - created_at 倒序 + id 倒序（稳定序），limit/offset 分页遍历全量
+      （可视化页码导航用，突破单页上限）
+    - 返回 (rows, total)：total 为命中总数（count 查询，前端算总页数）；不 commit
+    """
+    if status is not None and status not in ("approved", "archived"):
+        raise UserInputError(f"非法 status: {status!r}，合法值: approved/archived/None")
+    spec = FilterSpec(
+        system_id=system_id,
+        project_id=project_id,
+        node_types=node_types,
+        status=status or "",
+        exclude_deleted=status != "archived" and status is not None,
+    )
+    clauses = compile_sqlalchemy(spec)
+    if q:
+        like = f"%{q}%"
+        clauses.append(
+            or_(
+                KnowledgeNode.title.ilike(like),
+                KnowledgeNode.requirement_key.ilike(like),
+            )
+        )
+    total = int(
+        (
+            await session.execute(
+                select(func.count()).select_from(KnowledgeNode).where(*clauses)
+            )
+        ).scalar_one()
+    )
+    stmt = (
+        select(KnowledgeNode)
+        .where(*clauses)
+        .order_by(KnowledgeNode.created_at.desc(), KnowledgeNode.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    rows = list((await session.execute(stmt)).scalars().all())
+    return rows, total
+
+
+async def get_project_profiles_by_ids(
+    session: AsyncSession, *, project_ids: list[uuid.UUID]
+) -> list[KnowledgeNode]:
+    """按业务 project_id 批量取项目档案节点（可视化列表视图项目标题桶）。
+
+    语义注意：project_id 是业务外键（system_project 挂载/资产归属维度），
+    非 ProjectProfile 节点主键；ProjectProfile.project_id 才是关联锚点。
+    同一 project_id 理论上唯一对应一个档案节点，重复时由调用方取先到者。
+    """
+    if not project_ids:
+        return []
+    stmt = select(KnowledgeNode).where(
+        KnowledgeNode.type == "ProjectProfile",
+        KnowledgeNode.project_id.in_(project_ids),
+    )
+    return list((await session.execute(stmt)).scalars().all())
 
 
 async def get_system_project_ids(
@@ -762,11 +1257,67 @@ async def set_system_projects(
     system_id: uuid.UUID,
     project_ids: list[uuid.UUID],
 ) -> int:
-    """重置某 System 的项目绑定（幂等：先清空再批量插入，不 commit）。"""
+    """重置某 System 的项目绑定（幂等：先清空再批量插入，不 commit）。
+
+    重复 project_id 去重，避免复合主键冲突导致整次调用失败。
+    """
+    uniq = list(dict.fromkeys(project_ids))
     await session.execute(
         delete(SystemProject).where(SystemProject.system_id == system_id)
     )
-    for pid in project_ids:
+    for pid in uniq:
         session.add(SystemProject(system_id=system_id, project_id=pid))
     await session.flush()
-    return len(project_ids)
+    return len(uniq)
+
+
+async def add_system_projects(
+    session: AsyncSession,
+    *,
+    system_id: uuid.UUID,
+    project_ids: list[uuid.UUID],
+) -> int:
+    """增量追加 system↔project 归属（幂等，不 commit）。
+
+    复合主键 (system_id, project_id) 冲突跳过——重复追加同一项目无副作用。
+    与 set_system_projects（全量重置）相对：agent「往系统挂一个项目」的
+    常用路径，不动既有归属。返回实际新增条数。
+    """
+    if not project_ids:
+        return 0
+    # RETURNING 只返回实际插入的行（冲突跳过的不返回）——精确计数新增条数；
+    # 不带 RETURNING 时 ON CONFLICT 的 rowcount 在 psycopg 下为 -1，不可用
+    result = await session.execute(
+        pg_insert(SystemProject)
+        .values([
+            {"system_id": system_id, "project_id": pid} for pid in project_ids
+        ])
+        .on_conflict_do_nothing()
+        .returning(SystemProject.project_id)
+    )
+    added = [r[0] for r in result.fetchall()]
+    await session.flush()
+    return len(added)
+
+
+async def remove_system_projects(
+    session: AsyncSession,
+    *,
+    system_id: uuid.UUID,
+    project_ids: list[uuid.UUID],
+) -> int:
+    """精确移除 system↔project 归属中的指定项（其余保留，不 commit）。
+
+    与 set_system_projects（全量重置）相对：只删传入的关联行，
+    system 下其他项目归属不受影响。返回实际删除条数。
+    """
+    if not project_ids:
+        return 0
+    result = await session.execute(
+        delete(SystemProject).where(
+            SystemProject.system_id == system_id,
+            SystemProject.project_id.in_(project_ids),
+        )
+    )
+    await session.flush()
+    return int(getattr(result, "rowcount", 0) or 0)

@@ -1,16 +1,17 @@
-"""审批批次 CRUD 与提交（FIX-24 从 service.py 拆出的 repository 模块）。
+"""审批批次 CRUD 与提交。
 
 职责：状态机常量与异常定义、批次 CRUD（submit_batch/_create_batch、
 list_pending_batches、get_batch_detail、_find_by_idempotency_key）。
 
-submit_batch 内的幂等重放 + SAVEPOINT（FIX-13）并发处理逻辑随提交一并收拢于此。
+submit_batch 内的幂等重放 + SAVEPOINT 并发处理逻辑随提交一并收拢于此。
 不 commit，由调用方（gateway 工具）控制事务边界。
 """
 
 import uuid
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -30,7 +31,8 @@ BATCH_TYPES: frozenset[str] = frozenset({
     "submit_dev_artifacts",
     "update_requirement_relations",
     "update_node",
-    "generate_rule_edges",  # ENH-01：规则边生成器提交的边批次
+    "bind_requirement",  # 悬浮需求 ↔ 项目归属绑定（ISSUE-15，node+update 载荷带 project_id）
+    "generate_rule_edges",  # 规则边生成器提交的边批次
 })
 
 # 状态机常量
@@ -50,10 +52,6 @@ class BatchStatusError(Exception):
     """批次状态不允许当前操作时抛出（如已审批的批次再次审批）。"""
 
 
-class IdempotencyConflictError(Exception):
-    """幂等键冲突时抛出（同 operation_id 已有不同内容的批次）。"""
-
-
 async def submit_batch(
     session: AsyncSession,
     *,
@@ -63,6 +61,7 @@ async def submit_batch(
     submitter_role: str,
     items: list[dict[str, Any]],
     operation_id: str | None = None,
+    submission_id: uuid.UUID | None = None,
 ) -> ApprovalBatch:
     """提交审批批次。
 
@@ -76,6 +75,7 @@ async def submit_batch(
             {"item_type": "node"/"edge", "action": "create"/"update"/"delete",
              "entity_type": "Requirement"/"implements"/..., "payload": {...}}
         operation_id: 幂等操作标识，None 时不参与幂等校验
+        submission_id: 批量提交分组 ID（publish_requirements 同一批共享），单条工具为 None
 
     返回：创建的 ApprovalBatch（含 items）。
 
@@ -107,9 +107,9 @@ async def submit_batch(
             return await get_batch_detail(session, existing.id)
 
     try:
-        # FIX-13：_create_batch 包 begin_nested()（SAVEPOINT），IntegrityError 竞态时
-        # 自动回滚至 savepoint，外事务状态不受影响（SQLAlchemy 标准恢复模式），
-        # 取代此前手动 session.rollback()（会废弃整个外事务）。
+        # _create_batch 包 begin_nested()（SAVEPOINT）：IntegrityError 竞态时仅
+        # 回滚至 savepoint，外事务状态不受影响（直接 rollback 会废弃整个外事务，
+        # SQLAlchemy 标准恢复模式）。
         async with session.begin_nested():
             return await _create_batch(
                 session,
@@ -119,11 +119,12 @@ async def submit_batch(
                 submitter_role=submitter_role,
                 items=items,
                 operation_id=operation_id,
+                submission_id=submission_id,
             )
     except IntegrityError:
         # 并发同 operation_id 提交：两个请求都通过幂等检查后各自插入，
         # 第二个撞唯一约束 uq_approval_batch_idempotency。SAVEPOINT 已回滚本次
-        # 未成功的插入（外事务仍可用），回查已存在的批次做幂等重放（AUDIT §2.17）。
+        # 未成功的插入（外事务仍可用），回查已存在的批次做幂等重放。
         if operation_id is None:
             raise
         existing = await _find_by_idempotency_key(
@@ -143,6 +144,7 @@ async def _create_batch(
     submitter_role: str,
     items: list[dict[str, Any]],
     operation_id: str | None,
+    submission_id: uuid.UUID | None = None,
 ) -> ApprovalBatch:
     """创建审批批次的核心逻辑（submit_batch 内部）。"""
     # 3. 校验 items 非空与 payload 合规性
@@ -173,6 +175,7 @@ async def _create_batch(
         summary=summary,
         status=STATUS_PENDING_REVIEW,
         operation_id=operation_id,
+        submission_id=submission_id,
     )
     session.add(batch)
     await session.flush()  # 生成 batch.id
@@ -217,33 +220,122 @@ async def list_pending_batches(
     session: AsyncSession,
     *,
     project_id: uuid.UUID | None = None,
+    submission_id: uuid.UUID | None = None,
+    batch_ids: list[uuid.UUID] | None = None,
+    order_asc: bool = False,
+    after_submitted_at: datetime | None = None,
+    after_batch_id: uuid.UUID | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> list[ApprovalBatch]:
     """查询待审批批次列表。
 
-    可选 project_id 过滤。返回 status=pending_review 的批次，按 submitted_at 降序。
+    可选 project_id / submission_id / batch_ids 过滤。返回 status=pending_review
+    的批次；默认按 submitted_at 降序，order_asc=True 时按 (submitted_at, id) 升序
+    （配合 after_* 做 keyset 分页，避免处理中集合收缩导致跳批）。
     不预加载 items（列表场景只需批次元数据）。
     """
-    stmt = (
-        select(ApprovalBatch)
-        .where(ApprovalBatch.status == STATUS_PENDING_REVIEW)
-        .order_by(ApprovalBatch.submitted_at.desc())
-        .limit(limit)
-        .offset(offset)
+    stmt = select(ApprovalBatch).where(
+        ApprovalBatch.status == STATUS_PENDING_REVIEW
     )
+    if order_asc:
+        stmt = stmt.order_by(
+            ApprovalBatch.submitted_at.asc(), ApprovalBatch.id.asc()
+        )
+        if after_submitted_at is not None and after_batch_id is not None:
+            stmt = stmt.where(
+                or_(
+                    ApprovalBatch.submitted_at > after_submitted_at,
+                    and_(
+                        ApprovalBatch.submitted_at == after_submitted_at,
+                        ApprovalBatch.id > after_batch_id,
+                    ),
+                )
+            )
+    else:
+        stmt = stmt.order_by(ApprovalBatch.submitted_at.desc())
+    stmt = stmt.limit(limit).offset(offset)
     if project_id is not None:
         stmt = stmt.where(ApprovalBatch.project_id == project_id)
+    if submission_id is not None:
+        stmt = stmt.where(ApprovalBatch.submission_id == submission_id)
+    if batch_ids:
+        stmt = stmt.where(ApprovalBatch.id.in_(batch_ids))
 
     result = await session.execute(stmt)
     return list(result.scalars().all())
 
 
+async def count_pending_batches(
+    session: AsyncSession,
+    *,
+    submission_id: uuid.UUID | None = None,
+    batch_ids: list[uuid.UUID] | None = None,
+) -> int:
+    """待审批批次总数（可选 submission/batch_ids 过滤）。"""
+    stmt = select(func.count()).select_from(ApprovalBatch).where(
+        ApprovalBatch.status == STATUS_PENDING_REVIEW
+    )
+    if submission_id is not None:
+        stmt = stmt.where(ApprovalBatch.submission_id == submission_id)
+    if batch_ids:
+        stmt = stmt.where(ApprovalBatch.id.in_(batch_ids))
+    result = await session.execute(stmt)
+    return int(result.scalar() or 0)
+
+
+async def list_batches_by_submission(
+    session: AsyncSession,
+    *,
+    submission_id: uuid.UUID,
+    submitted_by: str | None = None,
+    limit: int = 200,
+    offset: int = 0,
+) -> list[ApprovalBatch]:
+    """按 submission_id 查询全部批次（含已审批），按提交时间升序。"""
+    stmt = (
+        select(ApprovalBatch)
+        .where(ApprovalBatch.submission_id == submission_id)
+        .order_by(ApprovalBatch.submitted_at.asc(), ApprovalBatch.id.asc())
+        .options(selectinload(ApprovalBatch.items))
+        .limit(limit)
+        .offset(offset)
+    )
+    if submitted_by is not None:
+        stmt = stmt.where(ApprovalBatch.submitted_by == submitted_by)
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def count_batches_by_submission(
+    session: AsyncSession,
+    *,
+    submission_id: uuid.UUID,
+    submitted_by: str | None = None,
+) -> int:
+    """按 submission_id 统计批次总数（可选提交者过滤）。"""
+    stmt = (
+        select(func.count())
+        .select_from(ApprovalBatch)
+        .where(ApprovalBatch.submission_id == submission_id)
+    )
+    if submitted_by is not None:
+        stmt = stmt.where(ApprovalBatch.submitted_by == submitted_by)
+    result = await session.execute(stmt)
+    return int(result.scalar() or 0)
+
+
 async def get_batch_detail(
     session: AsyncSession,
     batch_id: uuid.UUID,
+    *,
+    for_update: bool = False,
 ) -> ApprovalBatch:
     """查询批次详情（含 items，预加载避免 N+1 查询）。
+
+    for_update=True 时对批次主行加 `FOR UPDATE` 行锁（items 由 selectinload 单独
+    查询，不加锁）。审批/拒绝/自动处理等状态机写入口必须走加锁路径，避免并发
+    双审批重复写入。
 
     不存在抛 BatchNotFoundError。
     """
@@ -252,10 +344,27 @@ async def get_batch_detail(
         .options(selectinload(ApprovalBatch.items))
         .where(ApprovalBatch.id == batch_id)
     )
+    if for_update:
+        stmt = stmt.with_for_update()
     result = await session.execute(stmt)
     batch = result.scalar_one_or_none()
     if batch is None:
         raise BatchNotFoundError(f"批次不存在: {batch_id}")
+    return batch
+
+
+async def get_pending_batch(
+    session: AsyncSession, batch_id: uuid.UUID, *, verb: str
+) -> ApprovalBatch:
+    """查回批次并校验处于 pending_review（审批/拒绝/自动处理的状态机入口共用）。
+
+    verb 用于错误文案（如「审批通过」「自动处理」）。
+    """
+    batch = await get_batch_detail(session, batch_id, for_update=True)
+    if batch.status != STATUS_PENDING_REVIEW:
+        raise BatchStatusError(
+            f"批次状态不允许{verb}: 当前={batch.status}, 期望={STATUS_PENDING_REVIEW}"
+        )
     return batch
 
 

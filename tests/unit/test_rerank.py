@@ -35,7 +35,7 @@ class _FakeSettings:
 
     ENABLE_RERANK = True
     RERANK_MODEL_PATH = "/models/bge-reranker-base"
-    RERANK_TOP_K = 30
+    RERANK_TOP_K = 10
 
 
 class _FakeRerankClient:
@@ -135,3 +135,76 @@ async def test_rerank_respects_top_n(_patch_settings):
     results = _three_results()
     out = await _apply_rerank(results, client, top_n=2, query="q")
     assert len(out) == 2
+
+
+async def test_rerank_hydrates_full_content_and_key_properties(_patch_settings):
+    """精排输入包含 200 字后的正文和关键属性，且候选只批量补读一次。"""
+    _patch_settings()
+    result = SearchResult(
+        node_id=uuid.UUID(UUID_A),
+        title="医保结算服务",
+        content="摘要",
+        node_type="CodeSnippet",
+        score=0.9,
+        source="fused",
+        properties={
+            "name": "MedicalSettlementService",
+            "file_path": "medical/settlement/service.py",
+            "signature": "settle(...)",
+        },
+        tags=["结算"],
+    )
+    full_content = "前" * 250 + "正文后段的撤销规则"
+    loader_calls = []
+
+    async def load_content(node_ids):
+        loader_calls.append(node_ids)
+        return {result.node_id: full_content}
+
+    client = _FakeRerankClient(scores=[0.9])
+    out = await _apply_rerank(
+        [result], client, top_n=10, query="撤销规则", content_loader=load_content
+    )
+
+    assert out == [result]
+    assert loader_calls == [[result.node_id]]
+    rerank_text = client.calls[0][1][0]
+    assert "正文后段的撤销规则" in rerank_text
+    assert "name: MedicalSettlementService" in rerank_text
+    assert "file_path: medical/settlement/service.py" in rerank_text
+    assert "signature: settle(...)" in rerank_text
+    assert "标签: 结算" in rerank_text
+
+
+async def test_rerank_content_loader_error_falls_back_to_rrf(_patch_settings):
+    """正文补读失败不得让检索失败，也不得继续调用精排。"""
+    _patch_settings()
+    results = _three_results()
+
+    async def fail_loader(_node_ids):
+        raise RuntimeError("database unavailable")
+
+    client = _FakeRerankClient(scores=[0.1, 0.9, 0.5])
+    out = await _apply_rerank(
+        results, client, top_n=10, query="q", content_loader=fail_loader
+    )
+
+    assert [r.node_id for r in out] == [r.node_id for r in results]
+    assert client.calls == []
+
+
+async def test_rerank_disabled_does_not_hydrate_content(_patch_settings):
+    """未启用精排时不补读正文。"""
+    _patch_settings(ENABLE_RERANK=False)
+
+    async def forbidden_loader(_node_ids):
+        raise AssertionError("禁用精排时不得补读")
+
+    client = _FakeRerankClient(scores=[0.9, 0.1])
+    results = [_result(UUID_A, "A", "a"), _result(UUID_B, "B", "b")]
+    out = await _apply_rerank(
+        results, client, top_n=10, query="q", content_loader=forbidden_loader
+    )
+
+    assert len(out) == 2
+    assert client.calls == []

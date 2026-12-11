@@ -19,8 +19,10 @@ from conftest import match_pattern
 from sqlalchemy import select
 
 from mem_lake.audit.service import query_audit_logs
+from mem_lake.auth.service import create_access_key as svc_create_access_key
 from mem_lake.gateway.tools.query_tools import (
     _get_project_info_core,
+    _resolve_actor_names,
     _to_audit_log_item_output,
 )
 from mem_lake.knowledge.models import KnowledgeNode
@@ -280,14 +282,88 @@ class TestAnalyzeImpactScope:
     async def test_impact_analysis_nonexistent_requirement(
         self, db_session, graph_store
     ):
-        """不存在需求节点的影响范围分析返回 requirement=None。"""
+        """不存在需求节点时明确报错（09-29 报告：静默全空结构导致 Agent 误判 not_found）。"""
+        import pytest as _pytest
+
+        from mem_lake.search.graph import GraphSearcher
+        searcher = GraphSearcher(graph_store)
+        with _pytest.raises(ValueError, match="不存在"):
+            await searcher.impact_analysis(
+                db_session, requirement_id=uuid.uuid4(), max_depth=5
+            )
+
+    async def test_impact_analysis_references_and_described_by_visible(
+        self, db_session, graph_store, mock_embedding_client, knowledge_helpers
+    ):
+        """09-29 报告 P0-1：references/described_by 挂载的资产对影响分析可见。
+
+        按官方写入契约沉淀的存量资产（references 边）+ described_by 挂载的
+        Pitfall 必须进入影响范围，且返回结构含 pitfalls 段。
+        """
+        project_id = uuid.uuid4()
+        req_node = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=project_id,
+            node_type="Requirement",
+            title="门诊收费需求",
+            content="收费单关单",
+            properties=knowledge_helpers["Requirement"](),
+            created_by="ak_pm",
+            system_id=uuid.uuid4(),
+        )
+        sol_node = await create_node(
+            db_session, graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=project_id, node_type="Solution",
+            title="双锚点分离方案", content="跨代同步：双锚点分离",
+            properties=knowledge_helpers["Solution"](),
+            created_by="ak_dev",
+        )
+        intent_node = await create_node(
+            db_session, graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=project_id, node_type="DesignIntent",
+            title="收费通道互斥门禁", content="互斥门禁意图",
+            properties=knowledge_helpers["DesignIntent"](),
+            created_by="ak_dev",
+        )
+        pit_node = await create_node(
+            db_session, graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=project_id, node_type="Pitfall",
+            title="adjust_total_price 误判陷阱", content="退费行不含比例",
+            properties=knowledge_helpers["Pitfall"](),
+            created_by="ak_dev",
+        )
+        from mem_lake.knowledge.repository import add_edge
+        for target, etype in (
+            (sol_node, "references"),
+            (intent_node, "references"),
+            (pit_node, "described_by"),
+        ):
+            await add_edge(
+                db_session, graph_store=graph_store,
+                from_id=req_node.id, to_id=target.id,
+                edge_type=etype, actor="ak_dev",
+            )
+
         from mem_lake.search.graph import GraphSearcher
         searcher = GraphSearcher(graph_store)
         result = await searcher.impact_analysis(
-            db_session, requirement_id=uuid.uuid4(), max_depth=5
+            db_session, requirement_id=req_node.id, max_depth=5
         )
-        assert result["requirement"] is None
-        assert result["codes"] == []
+        def titles(seg):
+            return {
+                (d.get("properties") or {}).get("title")
+                for d in result.get(seg, [])
+            }
+        assert "双锚点分离方案" in titles("solutions"), "references 挂载的 Solution 必须可见"
+        assert "收费通道互斥门禁" in titles("design_intents"), "references 挂载的 DesignIntent 必须可见"
+        assert "adjust_total_price 误判陷阱" in titles("pitfalls"), (
+            "described_by 挂载的 Pitfall 必须进入新返回段 pitfalls"
+        )
 
 
 # ============================================================================
@@ -790,6 +866,43 @@ class TestGetRequirementContext:
         # 应至少返回 1 个关联节点（CodeSnippet）
         assert len(related) >= 1
 
+
+    async def test_context_traverse_carries_requirement_metadata(
+        self, db_session, graph_store, mock_embedding_client, knowledge_helpers
+    ):
+        """关联需求节点透出 requirement_key/source_doc/status（回执核对用）。"""
+        from mem_lake.knowledge.repository import add_edge
+        from mem_lake.search.filters import FilterSpec
+        from mem_lake.search.graph import GraphSearcher
+
+        project_id, system_id = uuid.uuid4(), uuid.uuid4()
+        req = await create_node(
+            db_session, graph_store=graph_store, embedding_client=mock_embedding_client,
+            project_id=project_id, node_type="Requirement", title="主需求",
+            content="内容", properties=knowledge_helpers["Requirement"](),
+            created_by="ak_pm", system_id=system_id,
+        )
+        rel_props = knowledge_helpers["Requirement"]()
+        rel_props["source_doc"] = "doc#1"
+        related_req = await create_node(
+            db_session, graph_store=graph_store, embedding_client=mock_embedding_client,
+            project_id=project_id, node_type="Requirement", title="关联需求",
+            content="关联内容", properties=rel_props, created_by="ak_pm",
+            system_id=system_id,
+        )
+        await add_edge(
+            db_session, graph_store=graph_store, from_id=req.id,
+            to_id=related_req.id, edge_type="relates_to", actor="ak_pm",
+        )
+
+        results = await GraphSearcher(graph_store).context_traverse(
+            db_session, req.id, depth=2, filters=FilterSpec(project_id=project_id)
+        )
+        hit = next(r for r in results if r.node_id == related_req.id)
+        assert hit.requirement_key
+        assert hit.status == "approved"
+        assert hit.source_doc == "doc#1"
+
     async def test_context_floating_req_with_related_code(
         self, db_session, graph_store, mock_embedding_client, knowledge_helpers
     ):
@@ -1082,3 +1195,100 @@ class TestQueryAuditLog:
         assert output.target_type == "node"
         assert output.target_id == node.id
         assert output.created_at is not None
+
+
+# ============================================================================
+# C1/ISSUE-18：审计 actor 回显 name（保留 UUID 兼容）
+# ============================================================================
+
+
+class TestActorNameResolution:
+    """actor → access_key.name 解析与出参回显。"""
+
+    async def test_resolve_actor_names(self, db_session):
+        """仅解析「UUID 形式且已登记 name」的 actor；非 UUID/未登记/不存在返回缺省。"""
+        named_id, _ = await svc_create_access_key(
+            db_session,
+            role="dev",
+            project_scope={"systems": [], "projects": []},
+            created_by="ak_admin",
+            name="示例系统-张三-dev",
+        )
+        unnamed_id, _ = await svc_create_access_key(
+            db_session,
+            role="dev",
+            project_scope={"systems": [], "projects": []},
+            created_by="ak_admin",
+        )
+        names = await _resolve_actor_names(
+            db_session,
+            {str(named_id), str(unnamed_id), "ak_dev", "system"},
+        )
+        assert names == {str(named_id): "示例系统-张三-dev"}
+
+    async def test_resolve_actor_names_empty(self, db_session):
+        """无 UUID 形式 actor 时不查库、返回空映射。"""
+        assert await _resolve_actor_names(db_session, {"ak_dev", "system"}) == {}
+
+    async def test_mapping_carries_actor_name_and_keeps_uuid(self, db_session):
+        """出参：actor 保留 UUID 原值（兼容），actor_name 为可读名；未传时为 None。"""
+        from mem_lake.audit.service import write_audit_log
+
+        key_id = uuid.uuid4()
+        log = await write_audit_log(
+            db_session,
+            actor=str(key_id),
+            action="tool_call",
+            target_type="tool",
+        )
+        with_name = _to_audit_log_item_output(log, actor_name="张三")
+        assert with_name.actor == str(key_id)
+        assert with_name.actor_name == "张三"
+
+        without = _to_audit_log_item_output(log)
+        assert without.actor == str(key_id)
+        assert without.actor_name is None
+
+
+async def test_get_requirement_graph_core_returns_nodes_and_edges(
+    db_session, graph_store, mock_embedding_client, knowledge_helpers
+):
+    """需求关系图：集合内节点 + 有向边（source→target）。"""
+    from mem_lake.gateway.tools.query_tools import _get_requirement_graph_core
+    from mem_lake.knowledge.repository import add_edge
+
+    project_id, system_id = uuid.uuid4(), uuid.uuid4()
+    a = await create_node(
+        db_session, graph_store=graph_store, embedding_client=mock_embedding_client,
+        project_id=project_id, node_type="Requirement", title="需求A", content="A",
+        properties=knowledge_helpers["Requirement"](), created_by="ak_pm",
+        system_id=system_id,
+    )
+    b = await create_node(
+        db_session, graph_store=graph_store, embedding_client=mock_embedding_client,
+        project_id=project_id, node_type="Requirement", title="需求B", content="B",
+        properties=knowledge_helpers["Requirement"](), created_by="ak_pm",
+        system_id=system_id,
+    )
+    await add_edge(
+        db_session, graph_store=graph_store, from_id=a.id, to_id=b.id,
+        edge_type="supersedes", actor="ak_pm",
+    )
+
+    await db_session.commit()
+    try:
+        out = await _get_requirement_graph_core(
+            project_id=project_id,
+            system_id=system_id,
+            source_doc_prefix=None,
+            limit=50,
+            graph_store=graph_store,
+        )
+    finally:
+        await _cleanup_project_data(db_session, graph_store, project_id)
+    assert out.total == 2
+    assert {n.node_id for n in out.nodes} == {a.id, b.id}
+    assert len(out.edges) == 1
+    assert out.edges[0].source == a.id
+    assert out.edges[0].target == b.id
+    assert out.edges[0].edge_type == "supersedes"

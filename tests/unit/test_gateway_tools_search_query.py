@@ -16,13 +16,11 @@ import pytest
 
 from mem_lake.gateway.tools.query_tools import (
     AuditLogItemOutput,
-    GetProjectProfileOutput,
-    GetRoleSkillsOutput,
-    ProjectProfileOutput,
     QueryAuditLogOutput,
     RelatedNodeOutput,
     RequirementContextOutput,
     _to_audit_log_item_output,
+    _to_related_node_output,
 )
 from mem_lake.gateway.tools.search_tools import (
     ConflictCheckOutput,
@@ -30,6 +28,7 @@ from mem_lake.gateway.tools.search_tools import (
     ImpactScopeOutput,
     ListKnowledgeOutput,
     SearchItemOutput,
+    _check_requirement_conflicts_core,
     _to_knowledge_node_output,
     _to_search_item_output,
 )
@@ -82,6 +81,21 @@ class TestToSearchItemOutput:
         output = _to_search_item_output(result)
         assert output.score is None
         assert output.source == "graph"
+
+    def test_vector_ready_flag(self):
+        """vector_ready 透传：缺省 False，显式 True 时回传。"""
+        result = SearchResult(
+            node_id=uuid.uuid4(),
+            title="新需求",
+            content="内容",
+            node_type="Requirement",
+            score=0.01,
+            source="fused",
+            properties={},
+            tags=[],
+        )
+        assert _to_search_item_output(result).vector_ready is False
+        assert _to_search_item_output(result, vector_ready=True).vector_ready is True
 
     def test_convert_with_empty_properties_and_tags(self):
         """空 properties 和 tags 转换。"""
@@ -170,6 +184,223 @@ class TestValidateAndThreshold:
         from mem_lake.gateway.tools.search_tools import _validate_query
 
         _validate_query("登录")
+
+
+# ============================================================================
+# 兜底逻辑：search_similar_requirements 省略 scope 时按 Key claims 回退
+# ============================================================================
+
+
+class TestResolveSearchScopeFallback:
+    """_resolve_search_scope_fallback 三分支 + admin 不接收。"""
+
+    def setup_method(self):
+        from mem_lake.gateway.tools._shared import resolve_search_scope_fallback
+        self.resolve = resolve_search_scope_fallback
+
+    def test_explicit_ids_pass_through(self):
+        p, s = uuid.uuid4(), uuid.uuid4()
+        out = self.resolve("dev", ["sys-a"], project_id=p, system_id=s)
+        assert out == (p, s)
+
+    def test_single_system_fallback(self):
+        sid = uuid.uuid4()
+        pid, sid_out = self.resolve("dev", [str(sid)], project_id=None, system_id=None)
+        assert pid is None
+        assert sid_out == sid
+
+    def test_no_system_bound_error(self):
+        with pytest.raises(ValueError, match="未绑定"):
+            self.resolve("dev", [], project_id=None, system_id=None)
+
+    def test_multiple_systems_error_lists_candidates(self):
+        s1, s2 = str(uuid.uuid4()), str(uuid.uuid4())
+        with pytest.raises(ValueError, match="多个 system"):
+            self.resolve("dev", [s1, s2], project_id=None, system_id=None)
+
+    def test_admin_no_fallback(self):
+        with pytest.raises(ValueError, match="至少提供一个"):
+            self.resolve("admin", [], project_id=None, system_id=None)
+
+
+# ============================================================================
+# 引擎明细开关：默认省 token 不回传 vector/fulltext，调试时显式打开
+# ============================================================================
+
+
+class TestRunHybridSearchContract:
+    """_run_hybrid_search 出参契约：fused + query_terms + candidates_total/returned。
+
+    引擎明细（vector/fulltext）与 include_engine_details 参数已在批次三删除——
+    出参只保留 agent 决策所需字段，防调试数据回流 schema。
+    """
+
+    def _make_result(self):
+        from mem_lake.search.fusion import SearchResult
+
+        nid = uuid.uuid4()
+        return {
+            "fused": [
+                SearchResult(node_id=nid, title="需求A", content="内容A", node_type="Requirement",
+                             score=0.9, source="fused", properties={}, tags=[]),
+            ],
+            "vector": [],
+            "fulltext": [],
+        }
+
+    async def test_output_has_no_debug_fields(self, monkeypatch):
+        """出参模型不含 vector/fulltext/total（调试与历史字段，防回流断言）。"""
+        from mem_lake.gateway.tools.search_tools import HybridSearchOutput
+
+        for banned in ("vector", "fulltext", "total"):
+            assert banned not in HybridSearchOutput.model_fields
+
+    async def test_candidates_total_counts_pre_filter(self, monkeypatch):
+        """candidates_total=阈值过滤后、截断前的候选数（批次五语义修正）。"""
+        from types import SimpleNamespace
+
+        from mem_lake.gateway.tools import search_tools
+        from mem_lake.search.fusion import SearchResult
+
+        fused_items = [
+            SearchResult(node_id=uuid.uuid4(), title="低分向量命中1", content="x",
+                         node_type="Requirement", score=0.31, source="fused", properties={}, tags=[]),
+            SearchResult(node_id=uuid.uuid4(), title="低分向量命中2", content="x",
+                         node_type="Requirement", score=0.25, source="fused", properties={}, tags=[]),
+            SearchResult(node_id=uuid.uuid4(), title="纯全文命中", content="x",
+                         node_type="Requirement", score=0.01, source="fused", properties={}, tags=[]),
+        ]
+        # vector 命中前 2 个（低分）——min_score 过滤依据 vector_score_map
+        vector_items = fused_items[:2]
+
+        async def fake_hybrid(**kw):
+            assert kw["min_score"] == 0.9
+            return {
+                "fused": [fused_items[2]],
+                "fused_pool": [fused_items[2]],
+                "vector": vector_items,
+                "fulltext": [],
+                "graph": [],
+            }
+
+        monkeypatch.setattr(
+            search_tools, "get_lifespan_context",
+            lambda: SimpleNamespace(embedding_client=None, graph_store=None),
+        )
+        monkeypatch.setattr(search_tools, "hybrid_search", fake_hybrid)
+
+        async def fake_ready_ids(session, node_ids):
+            return {fused_items[2].node_id}
+
+        monkeypatch.setattr(search_tools, "get_node_ids_with_vectors", fake_ready_ids)
+
+        out = await search_tools._run_hybrid_search(
+            project_id=uuid.uuid4(), query="q", node_types=("Requirement",),
+            top_n=10, tags=None, min_score=0.9,
+        )
+        # candidates_total 直接使用 fusion 已过滤、未按 top_n 截断的 fused_pool。
+        assert out.candidates_total == 1
+        assert len(out.fused) == 1  # 仅纯全文命中保留
+        assert out.returned == 1
+        assert out.fused[0].vector_ready is True
+
+
+async def test_code_query_wires_exact_terms_without_rewriting_semantic_query(monkeypatch):
+    """代码工具自动提取标识符，原始 query 与 match_mode 关键词路径保持独立。"""
+    from types import SimpleNamespace
+
+    from mem_lake.gateway.tools import search_tools
+
+    captured = {}
+
+    async def fake_hybrid(**kw):
+        captured.update(kw)
+        return {"fused": [], "fused_pool": [], "vector": [], "fulltext": [], "exact": []}
+
+    monkeypatch.setattr(
+        search_tools,
+        "get_lifespan_context",
+        lambda: SimpleNamespace(embedding_client=None, graph_store=None),
+    )
+    monkeypatch.setattr(search_tools, "hybrid_search", fake_hybrid)
+
+    out = await search_tools._run_hybrid_search(
+        project_id=uuid.uuid4(),
+        query="排查 MedicalSettlementService mdtrt_id",
+        node_types=("CodeSnippet",),
+        top_n=10,
+        tags=None,
+        min_score=None,
+        match_mode="any",
+    )
+
+    assert out.returned == 0
+    assert captured["query"] == "排查 MedicalSettlementService mdtrt_id"
+    assert captured["fulltext_query"] == "排查 OR MedicalSettlementService OR mdtrt_id"
+    assert captured["exact_terms"] == ("MedicalSettlementService", "mdtrt_id")
+
+
+# ============================================================================
+# match_mode 拆词 / tsquery lexeme 解析（批次二：召回稳定性）
+# ============================================================================
+
+
+class TestBuildFulltextQuery:
+    """_build_fulltext_query：match_mode=any 时查询词 OR 连接（websearch 原生语法）。"""
+
+    def setup_method(self):
+        from mem_lake.gateway.tools.search_tools import _build_fulltext_query
+
+        self.build = _build_fulltext_query
+
+    def test_mode_all_returns_query_asis(self):
+        """all 模式（默认）原样返回，不改变现有行为。"""
+        assert self.build("扫码枪 搜索药品", "all") == "扫码枪 搜索药品"
+
+    def test_mode_any_joins_terms_with_or(self):
+        """any 模式：空白拆词后用 OR 连接，交给 websearch_to_tsquery 做宽召回。"""
+        assert self.build("扫码枪 搜索药品", "any") == "扫码枪 OR 搜索药品"
+
+    def test_mode_any_single_term_unchanged(self):
+        """any 模式单词查询：无变化（OR 连接无意义）。"""
+        assert self.build("登录", "any") == "登录"
+
+    def test_mode_any_collapses_whitespace(self):
+        """多空格归一：拆词后重连接，容忍脏输入。"""
+        assert self.build("  甲    乙  丙 ", "any") == "甲 OR 乙 OR 丙"
+
+    def test_invalid_mode_raises(self):
+        """非法 match_mode 报错（由调用方 to_tool_error 转换）。"""
+        import pytest as _pytest
+
+        with _pytest.raises(ValueError, match="match_mode"):
+            self.build("x", "phrase")
+
+
+class TestParseTsqueryLexemes:
+    """_parse_tsquery_lexemes：从 websearch_to_tsquery 文本提取分词 lexeme 列表。"""
+
+    def test_phrase_and_conjunction(self):
+        from mem_lake.gateway.tools.search_tools import _parse_tsquery_lexemes
+
+        assert _parse_tsquery_lexemes("'扫' <-> '码' <-> '枪' & '搜索' <-> '药品'") == [
+            "扫", "码", "枪", "搜索", "药品",
+        ]
+
+    def test_plain_and(self):
+        from mem_lake.gateway.tools.search_tools import _parse_tsquery_lexemes
+
+        assert _parse_tsquery_lexemes("'甲' & '乙'") == ["甲", "乙"]
+
+    def test_empty_or_malformed_returns_empty(self):
+        from mem_lake.gateway.tools.search_tools import _parse_tsquery_lexemes
+
+        assert _parse_tsquery_lexemes("") == []
+        assert _parse_tsquery_lexemes("''") == []
+
+
+async def _async_return(value):
+    return value
 
 
 # ============================================================================
@@ -273,15 +504,14 @@ class TestOutputModels:
         assert item.source == "fused"
         assert item.score == 0.8
 
-    def test_hybrid_search_output_default_empty_lists(self):
-        """HybridSearchOutput 默认空列表。"""
-        output = HybridSearchOutput(
-            query="测试",
-            fused=[],
-            total=0,
-        )
-        assert output.vector == []
-        assert output.fulltext == []
+    def test_hybrid_search_output_minimal_contract(self):
+        """出参仅 agent 所需字段；调试/历史字段不得回流。"""
+        output = HybridSearchOutput(query="测试", fused=[])
+        assert output.returned == 0
+        assert output.candidates_total == 0
+        for banned in ("vector", "fulltext", "total"):
+            assert banned not in HybridSearchOutput.model_fields
+
 
     def test_conflict_check_output_no_conflict(self):
         """ConflictCheckOutput 无冲突场景。"""
@@ -315,40 +545,6 @@ class TestOutputModels:
             offset=0,
         )
         assert output.total == 0
-
-    def test_get_role_skills_output(self):
-        """GetRoleSkillsOutput 字段校验。"""
-        output = GetRoleSkillsOutput(
-            role="pm",
-            skills_markdown="# PM Skills",
-            version="1.0.0",
-            installation_guide="## Skills 文件放置指南",
-        )
-        assert output.role == "pm"
-        assert output.version == "1.0.0"
-        assert "放置指南" in output.installation_guide
-
-    def test_get_project_profile_output_none(self):
-        """GetProjectProfileOutput 无画像场景。"""
-        output = GetProjectProfileOutput(
-            project_id=uuid.uuid4(),
-            profile=None,
-        )
-        assert output.profile is None
-
-    def test_project_profile_output(self):
-        """ProjectProfileOutput 字段校验。"""
-        output = ProjectProfileOutput(
-            node_id=uuid.uuid4(),
-            title="项目名",
-            content="描述",
-            properties={"tech_stack": ["Python"]},
-            tags=["tag"],
-            version=1,
-            created_at="2026-08-02T12:00:00",
-            created_by="ak_admin",
-        )
-        assert output.properties == {"tech_stack": ["Python"]}
 
     def test_related_node_output(self):
         """RelatedNodeOutput 字段校验。"""
@@ -397,3 +593,100 @@ class TestOutputModels:
         )
         assert output.logs == []
         assert output.limit == 100
+
+
+class TestCheckRequirementConflictsScope:
+    """冲突预检 scope 解析：悬浮需求自动走 system，不强制 project。"""
+
+    async def test_floating_requirement_derives_system_scope(self, monkeypatch):
+        from contextlib import asynccontextmanager
+        from types import SimpleNamespace
+
+        from mem_lake.gateway.tools import search_tools
+
+        sid = uuid.uuid4()
+        calls: dict = {}
+
+        @asynccontextmanager
+        async def fake_session():
+            yield None
+
+        async def fake_get_node(session, node_id):
+            return SimpleNamespace(
+                project_id=None,
+                system_id=sid,
+                type="Requirement",
+                title="悬浮需求",
+                content="内容",
+                properties={"priority": "P1", "module": "m"},
+            )
+
+        def fake_validate_system(system_id):
+            calls["system"] = system_id
+
+        def fake_validate_project(project_id):
+            calls["project"] = project_id
+
+        async def fake_hybrid(**kw):
+            calls["filters"] = kw["filters"]
+            return {"fused": []}
+
+        async def fake_ready(session, node_ids):
+            return set()
+
+        monkeypatch.setattr(search_tools, "readonly_session", fake_session)
+        monkeypatch.setattr(search_tools, "get_node", fake_get_node)
+        monkeypatch.setattr(search_tools, "validate_system_access", fake_validate_system)
+        monkeypatch.setattr(search_tools, "validate_project_access", fake_validate_project)
+        monkeypatch.setattr(search_tools, "hybrid_search", fake_hybrid)
+        monkeypatch.setattr(search_tools, "get_node_ids_with_vectors", fake_ready)
+        monkeypatch.setattr(
+            search_tools,
+            "get_settings",
+            lambda: SimpleNamespace(
+                CONFLICT_SIMILARITY_THRESHOLD=0.85,
+                CONFLICT_SUGGEST_PENDING=0.95,
+            ),
+        )
+
+        out = await _check_requirement_conflicts_core(
+            project_id=None,
+            system_id=None,
+            requirement_id=uuid.uuid4(),
+            threshold=None,
+            top_n=5,
+            embedding_client=None,
+            graph_store=None,
+        )
+
+        assert calls["system"] == sid
+        assert "project" not in calls
+        assert calls["filters"].system_id == sid
+        assert calls["filters"].project_id is None
+        assert out.threshold == 0.85
+        assert out.has_conflict is False
+
+
+def test_related_node_output_carries_requirement_fields():
+    """关联节点出参透出 requirement_key/source_doc/status，便于回执核对。"""
+    result = SearchResult(
+        node_id=uuid.uuid4(),
+        title="关联需求",
+        content="内容",
+        node_type="Requirement",
+        score=None,
+        source="graph",
+        properties={},
+        tags=[],
+        edge_types=["relates_to"],
+        graph_depth=2,
+        requirement_key="SYS-0001",
+        status="approved",
+        source_doc="doc#1",
+    )
+    out = _to_related_node_output(result)
+    assert out.requirement_key == "SYS-0001"
+    assert out.source_doc == "doc#1"
+    assert out.status == "approved"
+    assert out.edge_type == ["relates_to"]
+    assert out.depth == 2

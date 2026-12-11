@@ -23,9 +23,12 @@ from conftest import mark_node_archived, match_pattern
 from mem_lake.knowledge.repository import (
     NodeNotFoundError,
     add_edge,
+    count_nodes_by_project,
     create_node,
     get_node,
+    get_node_ids_with_vectors,
     list_nodes_by_project,
+    list_project_ids_with_profile,
     update_node,
 )
 from mem_lake.knowledge.schema import SchemaValidationError
@@ -59,6 +62,45 @@ async def _get_facet_vector(session, node_id: uuid.UUID, facet: str) -> list[flo
 
 
 # ============ create_node ============
+
+
+async def test_get_node_ids_with_vectors(
+    db_session, graph_store, mock_embedding_client, knowledge_helpers
+):
+    """只返回已有 node_embedding 的节点；无向量节点不返回。"""
+    sid = uuid.uuid4()
+    with_vector = await create_node(
+        db_session,
+        graph_store=graph_store,
+        embedding_client=mock_embedding_client,
+        project_id=uuid.uuid4(),
+        node_type="Requirement",
+        title="有向量需求",
+        content="有向量",
+        properties=knowledge_helpers["Requirement"](),
+        created_by="ak_test",
+        system_id=sid,
+    )
+    without_vector = await create_node(
+        db_session,
+        graph_store=graph_store,
+        embedding_client=None,
+        project_id=None,
+        node_type="Requirement",
+        title="无向量需求",
+        content="无向量",
+        properties=knowledge_helpers["Requirement"](),
+        created_by="ak_test",
+        system_id=sid,
+        generate_vector=False,
+    )
+
+    ready = await get_node_ids_with_vectors(
+        db_session, [with_vector.id, without_vector.id]
+    )
+    assert ready == {with_vector.id}
+    assert await get_node_ids_with_vectors(db_session, []) == set()
+
 
 class TestCreateNode:
     """create_node 业务场景测试。"""
@@ -759,6 +801,91 @@ class TestListNodesByProject:
         assert len(nodes) == 2
         assert all(n.project_id == pid1 for n in nodes)
 
+    async def test_list_all_scope_includes_project_and_floating_nodes(
+        self, db_session, graph_store, mock_embedding_client, knowledge_helpers
+    ):
+        """project_id=None 应扫描全部有效节点，而不是仅扫描悬浮节点。"""
+        from sqlalchemy import select
+
+        from mem_lake.knowledge.models import KnowledgeNode
+
+        project_id = uuid.uuid4()
+        project_node = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=project_id,
+            node_type="CodeSnippet",
+            title="全库范围项目节点",
+            content="C",
+            properties=knowledge_helpers["CodeSnippet"](),
+            created_by="ak",
+        )
+        floating_node = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=None,
+            node_type="Requirement",
+            title="全库范围悬浮需求",
+            content="R",
+            properties=knowledge_helpers["Requirement"](),
+            created_by="ak",
+            system_id=uuid.uuid4(),
+        )
+        archived = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=uuid.uuid4(),
+            node_type="CodeSnippet",
+            title="全库范围归档节点",
+            content="C",
+            properties=knowledge_helpers["CodeSnippet"](),
+            created_by="ak",
+        )
+        await mark_node_archived(db_session, archived.id)
+        soft_deleted = await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=uuid.uuid4(),
+            node_type="CodeSnippet",
+            title="全库范围软删节点",
+            content="C",
+            properties=knowledge_helpers["CodeSnippet"](),
+            created_by="ak",
+        )
+        soft_deleted.is_deleted = True
+        await db_session.flush()
+
+        expected_ids = set(
+            (
+                await db_session.execute(
+                    select(KnowledgeNode.id).where(
+                        KnowledgeNode.status == "approved",
+                        KnowledgeNode.is_deleted == False,  # noqa: E712
+                    )
+                )
+            ).scalars()
+        )
+        nodes = await list_nodes_by_project(
+            db_session, project_id=None, limit=10000, order_by="id"
+        )
+
+        assert {node.id for node in nodes} == expected_ids
+        assert await count_nodes_by_project(db_session, project_id=None) == len(
+            expected_ids
+        )
+        assert {project_node.id, floating_node.id} <= expected_ids
+        assert archived.id not in expected_ids
+        assert soft_deleted.id not in expected_ids
+
+        project_nodes = await list_nodes_by_project(
+            db_session, project_id=project_id, order_by="id"
+        )
+        assert {node.id for node in project_nodes} == {project_node.id}
+
     async def test_list_filter_by_type(
         self, db_session, graph_store, mock_embedding_client, knowledge_helpers
     ):
@@ -818,6 +945,92 @@ class TestListNodesByProject:
         assert len(page1) == 2
         assert len(page2) == 2
         assert len(page3) == 1  # 最后一个
+
+
+# ============ list_project_ids_with_profile ============
+
+
+class TestListProjectIdsWithProfile:
+    """存在性判定（项目是否已建档）查询测试。"""
+
+    async def _make_profile(
+        self, session, graph_store, embedding_client, project_id, title="P"
+    ):
+        return await create_node(
+            session,
+            graph_store=graph_store,
+            embedding_client=embedding_client,
+            project_id=project_id,
+            node_type="ProjectProfile",
+            title=title,
+            content="画像内容",
+            properties={
+                "name": title,
+                "description": "d",
+                "tech_stack": ["Python"],
+                "architecture": "monolith",
+            },
+            created_by="ak",
+        )
+
+    async def test_returns_only_projects_with_profile(
+        self, db_session, graph_store, mock_embedding_client
+    ):
+        """有画像的项目进集合，无画像的不进。"""
+        pid_ok = uuid.uuid4()
+        pid_missing = uuid.uuid4()
+        await self._make_profile(
+            db_session, graph_store, mock_embedding_client, pid_ok, "有画像"
+        )
+
+        found = await list_project_ids_with_profile(
+            db_session, project_ids=[pid_ok, pid_missing]
+        )
+        assert found == {pid_ok}
+
+    async def test_duplicate_profiles_do_not_hide_other_projects(
+        self, db_session, graph_store, mock_embedding_client
+    ):
+        """回归：同一项目多份画像不得把其他项目的画像挤出结果集。
+
+        旧实现走 list_project_profiles(limit=N*4)，而该 LIMIT 是**全局**的
+        （created_at 倒序取前 N 行）——A 有 8 份画像时，B 的画像会被挤掉，
+        导致 B 被误判为「尚未建档」，合法授权被拒。
+        """
+        from datetime import datetime
+
+        from sqlalchemy import update as sa_update
+
+        from mem_lake.knowledge.models import KnowledgeNode
+
+        pid_many = uuid.uuid4()
+        pid_one = uuid.uuid4()
+        await self._make_profile(
+            db_session, graph_store, mock_embedding_client, pid_one, "画像B"
+        )
+        for i in range(8):
+            await self._make_profile(
+                db_session, graph_store, mock_embedding_client, pid_many, f"画像{i}"
+            )
+        # 让 A 的画像都比 B 新（created_at 倒序时 A 占据前 8 行）
+        # 注：Postgres now() 在同一事务内取值相同，故显式错开以保证顺序确定
+        rows = (
+            await db_session.execute(
+                sa_update(KnowledgeNode)
+                .where(KnowledgeNode.project_id == pid_many)
+                .values(created_at=datetime(2026, 1, 2, 0, 0, 0))
+            )
+        )
+        assert rows.rowcount == 8
+
+        found = await list_project_ids_with_profile(
+            db_session, project_ids=[pid_many, pid_one]
+        )
+        assert found == {pid_many, pid_one}
+
+    async def test_empty_input_returns_empty_set(self, db_session):
+        """空入参不查库。"""
+        assert await list_project_ids_with_profile(db_session, project_ids=[]) == set()
 
 
 # ============ 事务性共写 ============
@@ -1388,3 +1601,145 @@ class TestTransactionalIntegrity:
         edge_types = {r["label"] for r in rows}
         assert "implements" in edge_types
         assert "references" in edge_types
+
+
+class TestSetNodeProject:
+    """set_node_project 测试（ISSUE-15：悬浮 ↔ 项目绑定的一等仓储操作）。"""
+
+    async def _mk(self, db_session, graph_store, mock_embedding_client, knowledge_helpers, *, project_id=None):
+        return await create_node(
+            db_session,
+            graph_store=graph_store,
+            embedding_client=mock_embedding_client,
+            project_id=project_id,
+            node_type="Requirement",
+            title="绑定测试需求",
+            content="验证 project 归属变更",
+            properties=knowledge_helpers["Requirement"](),
+            created_by="ak_pm",
+            system_id=uuid.uuid4(),
+        )
+
+    async def test_bind_sets_project_and_bumps_version(
+        self, db_session, graph_store, mock_embedding_client, knowledge_helpers
+    ):
+        """悬浮 → 绑定：project_id 落库 + 版本 +1 + 审计含新旧值。"""
+        from mem_lake.knowledge.repository import set_node_project
+
+        node = await self._mk(db_session, graph_store, mock_embedding_client, knowledge_helpers)
+        target = uuid.uuid4()
+        before_version = node.version
+
+        updated = await set_node_project(
+            db_session, graph_store=graph_store, node_id=node.id,
+            project_id=target, actor="ak_pm",
+        )
+        assert updated.project_id == target
+        assert updated.version == before_version + 1
+        assert updated.system_id == node.system_id, "绑定不得变更 system 归属"
+
+        rows = await match_pattern(
+            graph_store, db_session, "MATCH (n {id: $nid}) RETURN n", {"nid": str(node.id)}
+        )
+        assert rows[0]["properties"]["project_id"] == str(target), "图投影须同步"
+
+    async def test_unbind_removes_project(
+        self, db_session, graph_store, mock_embedding_client, knowledge_helpers
+    ):
+        """项目 → 解绑：project_id 回 None + 图属性移除。"""
+        from mem_lake.knowledge.repository import set_node_project
+
+        project_id = uuid.uuid4()
+        node = await self._mk(
+            db_session, graph_store, mock_embedding_client, knowledge_helpers,
+            project_id=project_id,
+        )
+        updated = await set_node_project(
+            db_session, graph_store=graph_store, node_id=node.id,
+            project_id=None, actor="ak_pm",
+        )
+        assert updated.project_id is None
+
+        rows = await match_pattern(
+            graph_store, db_session, "MATCH (n {id: $nid}) RETURN n", {"nid": str(node.id)}
+        )
+        assert "project_id" not in rows[0]["properties"]
+
+    async def test_same_target_noop_without_version_bump(
+        self, db_session, graph_store, mock_embedding_client, knowledge_helpers
+    ):
+        """已是目标归属：幂等直返，不递增版本（断点续跑/重放安全）。"""
+        from mem_lake.knowledge.repository import set_node_project
+
+        project_id = uuid.uuid4()
+        node = await self._mk(
+            db_session, graph_store, mock_embedding_client, knowledge_helpers,
+            project_id=project_id,
+        )
+        before_version = node.version
+        updated = await set_node_project(
+            db_session, graph_store=graph_store, node_id=node.id,
+            project_id=project_id, actor="ak_pm",
+        )
+        assert updated.project_id == project_id
+        assert updated.version == before_version
+
+    async def test_nonexistent_node_raises(
+        self, db_session, graph_store, mock_embedding_client, knowledge_helpers
+    ):
+        """不存在的节点：抛 NodeNotFoundError（与仓储层其他函数一致）。"""
+        import pytest
+
+        from mem_lake.knowledge.repository import NodeNotFoundError, set_node_project
+
+        with pytest.raises(NodeNotFoundError):
+            await set_node_project(
+                db_session, graph_store=graph_store, node_id=uuid.uuid4(),
+                project_id=uuid.uuid4(), actor="ak_pm",
+            )
+
+    async def test_bind_does_not_regenerate_vectors(
+        self, db_session, graph_store, mock_embedding_client, knowledge_helpers
+    ):
+        """绑定不触发重 embed（facet 文本不含 project_id）——embed 调用数不变。"""
+        from mem_lake.knowledge.repository import set_node_project
+
+        node = await self._mk(db_session, graph_store, mock_embedding_client, knowledge_helpers)
+        mock_embedding_client.embed.reset_mock()
+        await set_node_project(
+            db_session, graph_store=graph_store, node_id=node.id,
+            project_id=uuid.uuid4(), actor="ak_pm",
+        )
+        mock_embedding_client.embed.assert_not_called()
+
+
+# ============================================================================
+# System ↔ Project 批量映射（get_project_info 的 system_meta 数据源）
+# ============================================================================
+
+
+async def test_get_project_systems_map_batch(db_session):
+    """一次批量返回 project → systems；多归属返回全部，未归属不伪造。"""
+    from mem_lake.knowledge.repository import (
+        add_system_projects,
+        create_system,
+        get_project_systems_map,
+        set_system_projects,
+    )
+
+    s1 = await create_system(db_session, name=f"sys-a-{uuid.uuid4().hex[:8]}")
+    s2 = await create_system(db_session, name=f"sys-b-{uuid.uuid4().hex[:8]}")
+    p1, p2, p3 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+
+    await set_system_projects(db_session, system_id=s1.id, project_ids=[p1, p2])
+    await add_system_projects(db_session, system_id=s2.id, project_ids=[p1])
+
+    mapping = await get_project_systems_map(
+        db_session, project_ids=[p1, p2, p3]
+    )
+
+    p1_systems = {name for _sid, name, _code in mapping[p1]}
+    p2_systems = {name for _sid, name, _code in mapping[p2]}
+    assert p1_systems == {s1.name, s2.name}, "多归属项目必须返回全部 system"
+    assert p2_systems == {s1.name}
+    assert mapping.get(p3, []) == [], "未挂载项目不能伪造归属"

@@ -8,7 +8,7 @@
 - 服务端单次 /embed 文本数上限 MAX_EMBED_TEXTS=128，超限返回 422；客户端在此按
   MAX_TEXTS_PER_REQUEST 分块后合并结果（与 embedding_server 常量需两端同步维护）。
 - 对瞬时错误做指数退避重试：仅限 ConnectError（请求未到达服务端）。超时（ReadTimeout）
-  明确【不】重试——2026-09-02 实测：大批量 encode 耗时可超分钟级，客户端超时重试会把
+  明确【不】重试——实测：大批量 encode 耗时可超分钟级，客户端超时重试会把
   已到达服务端的同一大请求重复压栈，服务端多个 encode 并发叠加直接推高内存（OOM 诱因）。
 """
 
@@ -34,7 +34,17 @@ DEFAULT_TIMEOUT = 600.0
 
 
 class EmbeddingError(Exception):
-    """Embedding 服务不可用、响应非 200 或维度不符时抛出。"""
+    """Embedding 服务不可用、响应非 200 或维度不符时抛出。
+
+    retryable：调用方可据此区分「该重试」与「该放弃」——
+    ConnectError/5xx 为瞬时错误（retryable=True）；ReadTimeout 明确
+    retryable=False（请求可能已到达服务端仍在计算，盲目重试会并发叠压，
+    实测 OOM 诱因），应等待后查询或稍后再试。
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class EmbeddingClient:
@@ -71,7 +81,7 @@ class EmbeddingClient:
         if not texts:
             return []
         EMBEDDING_CALLS.labels(op="embed").inc()
-        t = time.time()
+        t = time.perf_counter()
         try:
             results: list[list[float]] = []
             for i in range(0, len(texts), MAX_TEXTS_PER_REQUEST):
@@ -79,7 +89,28 @@ class EmbeddingClient:
                 results.extend(await self._embed_chunk(chunk, prompt, prompt_name))
             return results
         finally:
-            EMBEDDING_DURATION.labels(op="embed").observe(time.time() - t)
+            EMBEDDING_DURATION.labels(op="embed").observe(time.perf_counter() - t)
+
+    @staticmethod
+    def _json_object(resp: httpx.Response) -> dict[str, Any]:
+        """解析 JSON 响应；非 JSON/非对象统一转 EmbeddingError。
+
+        代理返回 HTML、服务端 200 但内容损坏时，不能让 ValueError 逃逸到
+        检索主路径（否则可选 rerank 也会拖垮整个搜索）。
+        """
+        try:
+            data = resp.json()
+        except (ValueError, TypeError) as exc:
+            raise EmbeddingError(
+                f"Embedding 服务返回非 JSON 响应: status={resp.status_code}",
+                retryable=False,
+            ) from exc
+        if not isinstance(data, dict):
+            raise EmbeddingError(
+                f"Embedding 服务响应不是 JSON 对象: {type(data).__name__}",
+                retryable=False,
+            )
+        return cast(dict[str, Any], data)
 
     async def _embed_chunk(
         self,
@@ -102,14 +133,21 @@ class EmbeddingClient:
                 if attempt < MAX_RETRIES:
                     await asyncio.sleep(RETRY_BASE_DELAY * (2**attempt))
                     continue
-                raise EmbeddingError(f"Embedding 服务连接失败: {exc}") from exc
+                raise EmbeddingError(
+                    f"Embedding 服务连接失败: {exc}", retryable=True
+                ) from exc
             except httpx.HTTPError as exc:
                 # 超时/读中断等：请求可能已到达服务端并在计算，重试会造成服务端
-                # 同一请求并发叠压（实测 OOM 诱因），故不重试，直接失败
-                raise EmbeddingError(f"Embedding 服务请求失败: {exc}") from exc
+                # 同一请求并发叠压（实测 OOM 诱因），故不重试，直接失败。
+                # str(ReadTimeout) 为空串，须带异常类型定位
+                raise EmbeddingError(
+                    f"Embedding 服务请求失败: {type(exc).__name__}: {exc!r}"
+                    "（请求可能已到达服务端仍在计算，勿立即重试以免叠压）",
+                    retryable=False,
+                ) from exc
 
             if resp.status_code == 200:
-                data = resp.json()
+                data = self._json_object(resp)
                 dim = data.get("dimension")
                 if dim != self._dimension:
                     raise EmbeddingError(
@@ -158,19 +196,21 @@ class EmbeddingClient:
         try:
             resp = await self._client.get("/health")
         except httpx.HTTPError as exc:
-            raise EmbeddingError(f"Embedding 健康检查失败: {exc}") from exc
+            raise EmbeddingError(
+                f"Embedding 健康检查失败: {type(exc).__name__}: {exc!r}",
+                retryable=isinstance(exc, httpx.ConnectError),
+            ) from exc
 
         if resp.status_code != 200:
             raise EmbeddingError(
                 f"Embedding 健康检查非 200: status={resp.status_code} body={resp.text}"
             )
 
-        data = resp.json()
+        data = self._json_object(resp)
         if data.get("status") != "ok":
             raise EmbeddingError(f"Embedding 服务状态异常: {data}")
 
-        # resp.json() 返回类型被 mypy 视为 Any，cast 收敛为声明的响应 dict 类型
-        return cast(dict[str, Any], data)
+        return data
 
     async def has_rerank(self) -> bool:
         """查询服务端是否已加载 rerank 模型。
@@ -193,7 +233,7 @@ class EmbeddingClient:
             return []
         body = {"query": query, "texts": texts}
         EMBEDDING_CALLS.labels(op="rerank").inc()
-        t = time.time()
+        t = time.perf_counter()
         try:
             resp = await self._client.post("/rerank", json=body)
         except httpx.HTTPError as exc:
@@ -204,7 +244,7 @@ class EmbeddingClient:
                 f"Rerank 返回非 200: status={resp.status_code} body={resp.text}"
             )
 
-        data = resp.json()
+        data = self._json_object(resp)
         scores = data.get("scores")
         order = data.get("order")
         if not isinstance(scores, list) or not isinstance(order, list):
@@ -218,7 +258,7 @@ class EmbeddingClient:
         restored = [0.0] * len(texts)
         for rank, idx in enumerate(order):
             restored[idx] = scores[rank]
-        EMBEDDING_DURATION.labels(op="rerank").observe(time.time() - t)
+        EMBEDDING_DURATION.labels(op="rerank").observe(time.perf_counter() - t)
         return restored
 
     async def close(self) -> None:

@@ -7,7 +7,7 @@
 - payload 校验（_validate_item_payload：node+create 必填字段、edge+create 类型与 from_id/to_id）
 - conflict_hint 合并逻辑（_merge_conflict_hints：空列表、无冲突、有冲突、聚合建议）
 - _to_uuid 类型转换边界
-- 异常类型层级（PayloadValidationError / BatchStatusError / BatchNotFoundError / IdempotencyConflictError）
+- 异常类型层级（PayloadValidationError / BatchStatusError / BatchNotFoundError）
 
 不依赖 DB：所有测试直接调用纯函数或常量，验证逻辑正确性。
 DB 依赖场景（如状态转换的实际写入、幂等键 DB 唯一约束）由 test_approval_flow.py 集成测试覆盖。
@@ -27,7 +27,6 @@ from mem_lake.approval.service import (
     TERMINAL_STATUSES,
     BatchNotFoundError,
     BatchStatusError,
-    IdempotencyConflictError,
     PayloadValidationError,
     _merge_conflict_hints,
     _to_uuid,
@@ -42,12 +41,14 @@ class TestBatchTypes:
     """BATCH_TYPES 白名单常量校验。"""
 
     def test_batch_types_contains_all_types(self):
-        """PDD 3.4 定义的批次类型 + update_node（c0ee66d）+ generate_rule_edges（ENH-01）均在白名单内。"""
+        """PDD 3.4 定义的批次类型 + update_node（c0ee66d）+ generate_rule_edges（ENH-01）
+        + bind_requirement（ISSUE-15 悬浮需求↔项目绑定，node+update 载荷带 project_id）均在白名单内。"""
         expected = {
             "publish_requirement",
             "submit_dev_artifacts",
             "update_requirement_relations",
             "update_node",
+            "bind_requirement",
             "generate_rule_edges",
         }
         assert set(BATCH_TYPES) == expected
@@ -63,6 +64,7 @@ class TestBatchTypes:
             "submit_dev_artifacts",
             "update_requirement_relations",
             "update_node",
+            "bind_requirement",
             "generate_rule_edges",
         ],
     )
@@ -124,20 +126,18 @@ class TestExceptionHierarchy:
         for exc_cls in (
             BatchNotFoundError,
             BatchStatusError,
-            IdempotencyConflictError,
             PayloadValidationError,
         ):
             assert issubclass(exc_cls, Exception)
 
     def test_exceptions_distinct(self):
-        """4 个异常类互不相同，便于调用方按类型捕获。"""
+        """3 个异常类互不相同，便于调用方按类型捕获。"""
         excs = {
             BatchNotFoundError,
             BatchStatusError,
-            IdempotencyConflictError,
             PayloadValidationError,
         }
-        assert len(excs) == 4
+        assert len(excs) == 3
 
     def test_batch_status_error_message_format(self):
         """BatchStatusError 消息含当前状态与期望状态（便于排障）。"""
@@ -446,25 +446,27 @@ class TestValidateItemPayload:
         }
         _validate_item_payload(item, 0)  # 不抛即通过
 
-    def test_edge_update_no_strict_validation(self):
-        """edge+update 提交时不强校验。"""
+    def test_edge_update_rejected(self):
+        """edge+update 执行器未实现，提交时必须拒绝。"""
         item = {
             "item_type": "edge",
             "action": "update",
             "entity_type": "implements",
             "payload": {},
         }
-        _validate_item_payload(item, 0)  # 不抛即通过
+        with pytest.raises(PayloadValidationError, match="edge\\+update"):
+            _validate_item_payload(item, 0)
 
-    def test_delete_action_no_strict_validation(self):
-        """delete action 提交时不强校验。"""
+    def test_delete_action_rejected(self):
+        """delete action 执行器未实现，提交时必须拒绝。"""
         item = {
             "item_type": "node",
             "action": "delete",
             "entity_type": "Requirement",
             "payload": {},
         }
-        _validate_item_payload(item, 0)  # 不抛即通过
+        with pytest.raises(PayloadValidationError, match="delete"):
+            _validate_item_payload(item, 0)
 
     def test_error_message_contains_index(self):
         """错误消息含 item 索引，便于定位批量提交中的具体项。"""
