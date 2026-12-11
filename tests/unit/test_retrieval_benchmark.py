@@ -702,6 +702,87 @@ async def test_mcp_runner_repeats_measured_rows_and_excludes_warmup(tmp_path):
     assert calls[0][1] == build_mcp_arguments(query)
 
 
+@pytest.mark.parametrize("failure_mode", ["raise", "malformed"])
+async def test_mcp_runner_records_errors_and_continues(failure_mode, tmp_path):
+    """测量异常只记录异常类名并继续后续题目，不再抹掉整份报告。"""
+    queries = load_dataset_from_dicts(
+        [_query_dict("q-success-1"), _query_dict("q-error"), _query_dict("q-success-2")],
+        tmp_path,
+    ).queries
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def call_tool(self, tool, arguments):
+            self.calls += 1
+            if self.calls == 2:
+                if failure_mode == "raise":
+                    raise RuntimeError("sensitive synthetic failure")
+                return SimpleNamespace(
+                    structured_content={"fused": "sensitive synthetic failure"}
+                )
+            return SimpleNamespace(
+                structured_content={
+                    "fused": [],
+                    "returned": 0,
+                    "candidates_total": 0,
+                    "degraded": False,
+                }
+            )
+
+    client = FakeClient()
+    results = await run_mcp_queries(
+        queries,
+        mcp_url="http://memlake-test.example/mcp",
+        mcp_key="caller-provided-key",
+        client_factory=lambda *_args, **_kwargs: client,
+    )
+
+    assert client.calls == 3
+    assert [row["result_status"] for row in results] == ["success", "error", "success"]
+    error = results[1]
+    assert error["query_id"] == "q-error"
+    assert error["error_type"] == (
+        "RuntimeError" if failure_mode == "raise" else "ValueError"
+    )
+    assert error["returned"] == 0
+    assert error["latency_basis"] == "client_e2e"
+    assert error["latency_ms"] >= 0
+    assert "sensitive synthetic failure" not in json.dumps(error)
+    assert aggregate_performance(results)["excluded"]["error"] == 1
+
+
+async def test_mcp_runner_warmup_failure_remains_fail_fast(tmp_path):
+    """预热失败仍直接中止，不能伪装成已完成测量协议。"""
+    query = load_dataset_from_dicts([_query_dict()], tmp_path).queries[0]
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def call_tool(self, tool, arguments):
+            raise RuntimeError("synthetic warmup failure")
+
+    with pytest.raises(RuntimeError, match="warmup failure"):
+        await run_mcp_queries(
+            [query],
+            mcp_url="http://memlake-test.example/mcp",
+            mcp_key="caller-provided-key",
+            client_factory=lambda *_args, **_kwargs: FakeClient(),
+            warmup=1,
+        )
+
+
 @pytest.mark.parametrize("overrides", [{"repeat": 0}, {"repeat": -1}, {"warmup": -1}])
 async def test_mcp_runner_rejects_invalid_rounds(overrides, tmp_path):
     query = load_dataset_from_dicts([_query_dict()], tmp_path).queries[0]
@@ -1087,3 +1168,95 @@ def test_cli_rejects_negative_regression_threshold(monkeypatch):
         with pytest.raises(SystemExit) as exc_info:
             main()
         assert exc_info.value.code == 1
+
+
+async def test_tool_errors_skip_baseline_comparison(tmp_path, monkeypatch):
+    """当前测量有错误时保留报告并跳过性能比较，不能由比较器抹掉报告。"""
+    from scripts.retrieval_benchmark import _async_main, build_parser
+
+    parser = build_parser()
+    dataset = tmp_path / "dataset.jsonl"
+    dataset.write_text(json.dumps(_query_dict()) + "\n", encoding="utf-8")
+    query = load_dataset(dataset).queries[0]
+    success_row = evaluate_query(
+        query, [], latency_ms=100, latency_basis="client_e2e"
+    )
+
+    async def success_runner(_queries, **_kwargs):
+        return [success_row]
+
+    monkeypatch.setattr("scripts.retrieval_benchmark.run_mcp_queries", success_runner)
+    baseline_args = _cli_args(parser, dataset, tmp_path / "baseline.json")
+    baseline = await _async_main(baseline_args)
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+
+    error_row = evaluate_query(
+        query,
+        [],
+        latency_ms=120,
+        latency_basis="client_e2e",
+        result_status="error",
+    )
+    error_row["error_type"] = "RuntimeError"
+
+    async def error_runner(_queries, **_kwargs):
+        return [error_row]
+
+    monkeypatch.setattr("scripts.retrieval_benchmark.run_mcp_queries", error_runner)
+    args = _cli_args(
+        parser,
+        dataset,
+        tmp_path / "current.json",
+        baseline_report=str(baseline_path),
+    )
+
+    report = await _async_main(args)
+
+    assert report["performance_comparison"]["status"] == "skipped_tool_errors"
+    assert report["user_path"]["queries"] == [error_row]
+
+
+def test_cli_tool_error_exit_code_precedes_other_failures(tmp_path, monkeypatch):
+    """测量错误报告仍落盘，退出码 4 优先于 consistency=2 和 performance=3。"""
+    from scripts.retrieval_benchmark import (
+        REPO_ROOT,
+        build_parser,
+        main,
+    )
+
+    parser = build_parser()
+    (REPO_ROOT / "docs" / "plan").mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=REPO_ROOT / "docs" / "plan") as directory:
+        root = Path(directory)
+        dataset = root / "dataset.jsonl"
+        dataset.write_text(json.dumps(_query_dict()) + "\n", encoding="utf-8")
+        query = load_dataset(dataset).queries[0]
+        error_row = evaluate_query(
+            query,
+            [],
+            latency_ms=12.5,
+            latency_basis="client_e2e",
+            result_status="error",
+        )
+        error_row["error_type"] = "RuntimeError"
+
+        async def fake_async_main(_args):
+            return {
+                "user_path": {"queries": [error_row]},
+                "consistency": {"status": "fail"},
+                "performance_comparison": {"status": "fail"},
+            }
+
+        monkeypatch.setattr("scripts.retrieval_benchmark._async_main", fake_async_main)
+        output = root / "tool-error.json"
+        args = _cli_args(parser, dataset, output)
+        monkeypatch.setattr("sys.argv", ["retrieval_benchmark.py"] + _argv_from_args(args))
+
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+
+        assert exc_info.value.code == 4
+        saved = json.loads(output.read_text(encoding="utf-8"))
+        assert saved["user_path"]["queries"][0]["result_status"] == "error"
+        assert saved["user_path"]["queries"][0]["error_type"] == "RuntimeError"

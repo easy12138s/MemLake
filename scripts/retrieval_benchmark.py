@@ -299,6 +299,7 @@ def evaluate_query(
     latency_basis: str = "unspecified",
     run_index: int = 1,
     result_status: str = "success",
+    error_type: str | None = None,
 ) -> dict[str, Any]:
     """生成单题排名与指标；node_type 指标保留完整用户排名，仅缩小正相关集合。"""
     ranked_ids = [str(hit["node_id"]) for hit in hits]
@@ -355,6 +356,7 @@ def evaluate_query(
         "latency_basis": latency_basis,
         "run_index": run_index,
         "result_status": result_status,
+        "error_type": error_type,
         "reranker": dict(
             reranker
             or {"status": "not_executed", "executed": False, "calls": 0, "fallbacks": 0}
@@ -762,7 +764,7 @@ async def run_mcp_queries(
     repeat: int = 1,
     warmup: int = 0,
 ) -> list[dict[str, Any]]:
-    """通过真实 HTTP FastMCP 调用链逐题执行；client_factory 仅供合成单测。"""
+    """逐题执行真实 HTTP FastMCP；预热失败抛出，测量异常记录类型并继续。"""
     if not mcp_url.startswith(("http://", "https://")):
         raise ValueError("mcp_url 必须是显式 HTTP(S) URL")
     if not mcp_key:
@@ -783,12 +785,34 @@ async def run_mcp_queries(
                 await client.call_tool(query.tool, build_mcp_arguments(query))
             for run_index in range(1, repeat + 1):
                 started = time.perf_counter()
-                result = await client.call_tool(query.tool, build_mcp_arguments(query))
-                latency_ms = (time.perf_counter() - started) * 1000
-                payload = _mcp_payload(result)
-                fused = payload.get("fused", [])
-                if not isinstance(fused, list):
-                    raise ValueError(f"MCP {query.query_id} 响应 fused 不是数组")
+                try:
+                    result = await client.call_tool(query.tool, build_mcp_arguments(query))
+                    latency_ms = (time.perf_counter() - started) * 1000
+                    payload = _mcp_payload(result)
+                    fused = payload.get("fused", [])
+                    if not isinstance(fused, list):
+                        raise ValueError(f"MCP {query.query_id} 响应 fused 不是数组")
+                except Exception as exc:  # noqa: BLE001 - 单题失败保留报告并继续后续测量
+                    latency_ms = (time.perf_counter() - started) * 1000
+                    rows.append(
+                        evaluate_query(
+                            query,
+                            [],
+                            latency_ms=latency_ms,
+                            latency_basis="client_e2e",
+                            run_index=run_index,
+                            result_status="error",
+                            error_type=type(exc).__name__,
+                            reranker={
+                                "status": "not_observable_over_mcp",
+                                "executed": None,
+                                "calls": None,
+                                "fallbacks": None,
+                            },
+                            candidate_basis="mcp_call_error_no_candidates",
+                        )
+                    )
+                    continue
                 rows.append(
                     evaluate_query(
                         query,
@@ -1416,13 +1440,19 @@ async def _async_main(args: argparse.Namespace) -> dict[str, Any]:
     if args.mode == "compare":
         report["consistency"] = _consistency(mcp_rows, ablation.rows if ablation else [])
     if args.baseline_report:
-        baseline = json.loads(Path(args.baseline_report).read_text(encoding="utf-8"))
-        report["performance_comparison"] = compare_performance_reports(
-            baseline,
-            report,
-            max_p95_regression_ms=args.max_p95_regression_ms,
-            max_p95_regression_ratio=args.max_p95_regression_ratio,
-        )
+        if _tool_error_count(report):
+            report["performance_comparison"] = {
+                "status": "skipped_tool_errors",
+                "reason": "测量存在工具错误，性能基线比较不适用",
+            }
+        else:
+            baseline = json.loads(Path(args.baseline_report).read_text(encoding="utf-8"))
+            report["performance_comparison"] = compare_performance_reports(
+                baseline,
+                report,
+                max_p95_regression_ms=args.max_p95_regression_ms,
+                max_p95_regression_ratio=args.max_p95_regression_ratio,
+            )
     return report
 
 
@@ -1454,6 +1484,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _tool_error_count(report: Mapping[str, Any]) -> int:
+    """统计真实用户路径中的失败测量；ablation-only 报告没有工具错误。"""
+    user_path = report.get("user_path") or {}
+    rows = user_path.get("queries") or []
+    return sum(row.get("result_status", "success") != "success" for row in rows)
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
@@ -1472,6 +1509,9 @@ def main() -> None:
         output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except Exception as exc:  # noqa: BLE001 - CLI 统一非零退出，不输出配置/Key
         parser.exit(1, f"retrieval benchmark failed: {type(exc).__name__}: {exc}\n")
+    tool_errors = _tool_error_count(report)
+    if tool_errors:
+        parser.exit(4, f"retrieval benchmark tool errors={tool_errors}; see {output}\n")
     if report.get("consistency", {}).get("status") == "fail":
         parser.exit(2, f"retrieval benchmark consistency failed; see {output}\n")
     if report.get("performance_comparison", {}).get("status") == "fail":
