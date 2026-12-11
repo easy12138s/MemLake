@@ -780,7 +780,7 @@ async def _run_hybrid_search(
 
     search_similar_requirements 与 search_code_snippets 共用此函数，
     仅 node_types 参数不同。min_score 过滤规则：**仅过滤纯向量命中**
-    ——有全文命中的节点不受阈值影响。
+    ——全文/Exact 确定性命中不受阈值影响；Exact 仅用于 CodeSnippet 检索。
     semantic_tags=true 时，先用 embedding 将 tags 扩展为项目内语义相近标签再过滤。
 
     match_mode=any 时全文引擎按空白拆词 OR 连接（多词任一命中即召回），

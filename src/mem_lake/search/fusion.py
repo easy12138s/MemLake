@@ -98,8 +98,8 @@ class SearchResult:
     """多引擎统一检索结果。
 
     向量/全文引擎的 score 是原始分数（cosine 相似度 0~1 / ts_rank_cd 0.x），
-    图遍历的 score 为 None（图遍历无相似度概念）。
-    RRF 融合后 score 替换为 RRF 分数，source 替换为 "fused"。
+    Exact/图遍历的 score 为 None（确定性标识符命中与图遍历均无余弦分）。
+    RRF 融合阶段先使用 RRF 分数，随后按命中来源映射为 score_kind 对应口径。
 
     数据信任字段（v1.1 新增）：
     - version：节点版本号，用于判断数据是否为最新
@@ -131,8 +131,8 @@ class SearchResult:
     # 内部诊断：产生当前向量分数的 Facet；不进入 MCP 默认出参。
     matched_facet: str | None = None
 
-    # 注意：fused 结果的 score 为向量余弦分（0~1，来自 vector 引擎），便于判相关性；
-    # 排序仍由 RRF 排名决定。RRF 原始分数仅用于融合排序，不直接透出。
+    # fused 结果：向量命中保留余弦分；纯全文/Exact 命中保留 RRF 分。
+    # 排序由 RRF 与可选 Reranker 决定，score_kind 用于区分这些分数口径。
 
 
 # 摘要截断长度（PDD 3.3：返回结果含原文摘要）
