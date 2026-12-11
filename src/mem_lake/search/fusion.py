@@ -1,7 +1,7 @@
-"""RRF 融合排序 + 并行三引擎检索入口。
+"""RRF 融合排序 + 并行多引擎检索入口。
 
 对齐 PDD 3.3/5.4：向量与全文结果通过 RRF 算法融合排序，融合在应用层完成。
-PDD 硬约束：三引擎检索使用自定义轻量级融合层，并行 asyncio.gather，统一 FilterSpec 编译。
+PDD 硬约束：多引擎检索使用自定义轻量级融合层，并行 asyncio.gather，统一 FilterSpec 编译。
 
 RRF 算法参考 Cormack 等人 2009 年 SIGIR 论文《Reciprocal Rank Fusion outperforms Condorcet
 and individual rank learning methods》。k=60 是论文在 TREC 数据集上扫描 k=1~100 后确定的
@@ -95,7 +95,7 @@ def _unwrap_engine_result(
 
 @dataclass
 class SearchResult:
-    """三引擎统一检索结果。
+    """多引擎统一检索结果。
 
     向量/全文引擎的 score 是原始分数（cosine 相似度 0~1 / ts_rank_cd 0.x），
     图遍历的 score 为 None（图遍历无相似度概念）。
@@ -330,18 +330,19 @@ async def hybrid_search(
     min_score: float | None = None,
     exact_terms: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """并行三引擎混合检索。
+    """并行多引擎混合检索。
 
-    向量与全文引擎并行执行并 RRF 融合；图遍历作为独立路径仅在提供 graph_node_id 时执行
-    （组合模式：先向量找起点，再图遍历展开），结果作为 "graph" 字段独立返回不参与融合。
+    向量、全文与可选 Exact 引擎并行执行并 RRF 融合；图遍历作为独立路径仅在提供
+    graph_node_id 时执行（组合模式：先向量找起点，再图遍历展开），结果作为
+    "graph" 字段独立返回不参与融合。
 
     每引擎独立 DB session：AsyncSession 非并发安全（SQLAlchemy 限制），
     asyncio.gather 共享单一 session 会触发锁竞争甚至报错；独立 session 使
-    三引擎在各自连接上真并行，总延迟 ≈ max(三引擎延迟)。检索为只读操作，
+    多引擎在各自连接上真并行，总延迟 ≈ max(多引擎延迟)。检索为只读操作，
     独立 session 不涉及事务一致性问题。
 
     分阶段耗时（A5）：embed / vector / fulltext / graph / fuse / rerank 经
-    SEARCH_PHASE_DURATION 上报（查询向量与三引擎并行，不牺牲原有并行收益）。
+    SEARCH_PHASE_DURATION 上报（查询向量与多引擎并行，不牺牲原有并行收益）。
 
     参数：
         query: 查询文本（向量引擎 embed_one 生成查询向量，全文引擎 websearch_to_tsquery）
@@ -356,9 +357,9 @@ async def hybrid_search(
             原 query 保语义完整；match_mode=any 的 OR 连接串在此传入
 
     返回：
-        {"fused": [...], "vector": [...], "fulltext": [...], "graph": [...],
-         "fulltext_tsquery": str}
-        fused 长度 <= top_n，vector/fulltext 长度 <= top_k，graph 长度取决于图遍历结果。
+        {"fused": [...], "vector": [...], "fulltext": [...], "exact": [...],
+         "graph": [...], "fulltext_tsquery": str}
+        fused 长度 <= top_n，vector/fulltext/exact 长度 <= top_k，graph 长度取决于图遍历结果。
         fulltext_tsquery 为 websearch_to_tsquery 的文本形态（分词自诊，供调用方
         解析 query_terms 回显）。
     """
@@ -376,7 +377,7 @@ async def hybrid_search(
     graph_searcher = GraphSearcher(graph_store)
     ft_query = fulltext_query if fulltext_query is not None else query
 
-    # 查询向量作为并发任务：embed 独立计时，同时与三引擎并行（避免串行增加 e2e）；
+    # 查询向量作为并发任务：embed 独立计时，同时与多引擎并行（避免串行增加 e2e）；
     # 同一 Task 被向量引擎与 gather 等待（不重复执行），embed 进 gather 以传播异常。
     async def _embed_task() -> list[float]:
         t_embed = time.perf_counter()
@@ -450,7 +451,7 @@ async def hybrid_search(
         finally:
             _observe_engine("graph", time.perf_counter() - t, timing)
 
-    # 并行执行 embed 与三引擎检索，总延迟 ≈ max(embed, 三引擎延迟)。
+    # 并行执行 embed 与多引擎检索，总延迟 ≈ max(embed, 多引擎延迟)。
     # 任一引擎失败时降级为“其余引擎结果 + degraded 标记”，避免 embedding/
     # 图服务故障拖垮整个读路径。
     t_recall = time.perf_counter()

@@ -1,18 +1,18 @@
-"""检索类工具：基于三引擎融合（向量/全文/图）的智能检索（只读）。
+"""检索类工具：多路融合检索与图检索（只读）。
 
-工具职责：转发 search 模块的三引擎融合检索与 graph.impact_analysis，
+工具职责：转发 search 模块的向量/全文/Exact 融合检索与 graph.impact_analysis，
 不在工具层写业务逻辑。所有工具为只读（READ_TOOL_ANNOTATIONS）。
 
 包含工具（PDD 6.1）：
 - search_similar_requirements（PM/Dev）：向量+全文融合检索相似需求
-- search_code_snippets（Dev）：向量+全文融合检索研发资产（CodeSnippet/Pitfall/Solution/DesignIntent）
+- search_code_snippets（Dev）：向量+全文+Exact 融合检索研发资产（CodeSnippet/Pitfall/Solution/DesignIntent）
 - analyze_impact_scope（PM/Dev）：图检索分析变更影响范围（Requirement→Code→Solution→Intent）
 - check_requirement_conflicts（PM）：向量检索检测需求冲突（同项目同类型高相似度）
 - list_knowledge（Admin）：分页列出项目知识节点（不走融合检索）
 
 设计要点：
 - 角色 RBAC 由中间件层控制，本文件不区分角色
-- 三引擎融合检索委托给 search/fusion.py（RRF 算法）
+- 多引擎融合检索委托给 search/fusion.py（RRF 算法）
 - search_similar_requirements 与 search_code_snippets 共用 _run_hybrid_search 辅助函数，
   仅 FilterSpec.node_types 不同（Requirement / CodeSnippet）
 - check_requirement_conflicts 复用 search_similar_requirements 的检索逻辑，
@@ -113,7 +113,7 @@ class HybridSearchOutput(CompactOutputModel):
 
     query: str = Field(description="原始查询文本")
     fused: list[SearchItemOutput] = Field(
-        description="融合结果（向量+全文，rerank 后），按相关性降序"
+        description="多路融合结果（rerank 后），按相关性降序"
     )
     query_terms: list[str] | None = Field(
         default=None,
@@ -343,8 +343,8 @@ def register_search_tools(mcp: FastMCP) -> None:
         ),
         min_score: float | None = Field(
             default=0.5,
-            description="仅过滤纯向量命中（0~1）；有全文命中的节点不受影响；"
-            "0.99=只要全文精确命中；None=关闭阈值",
+            description="仅过滤纯向量命中（0~1）；全文/Exact 确定性命中不受影响；"
+            "0.99=只保留全文/Exact 命中；None=关闭阈值",
         ),
         semantic_tags: bool = Field(
             default=False,
@@ -361,7 +361,7 @@ def register_search_tools(mcp: FastMCP) -> None:
             description="多词语义（全文引擎）：all=AND 全词命中（默认）/any=任一词命中即召回",
         ),
     ) -> HybridSearchOutput:
-        """向量+全文融合检索研发资产（CodeSnippet/Pitfall/Solution/DesignIntent，仅 approved）。
+        """向量+全文+Exact 融合检索研发资产（CodeSnippet/Pitfall/Solution/DesignIntent，仅 approved）。
 
         用于实现/方案/数据源/踩坑检索。query 用“业务实体+动作或实现名”
         （如“对账取数”“ReconQueryService”“medical_settlement_flow”），
@@ -776,7 +776,7 @@ async def _run_hybrid_search(
     fields: tuple[str, ...] | None = None,
     match_mode: str = "all",
 ) -> HybridSearchOutput:
-    """执行三引擎融合检索的共享辅助函数。
+    """执行多引擎融合检索的共享辅助函数。
 
     search_similar_requirements 与 search_code_snippets 共用此函数，
     仅 node_types 参数不同。min_score 过滤规则：**仅过滤纯向量命中**
