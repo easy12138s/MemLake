@@ -10,6 +10,8 @@
 - 对瞬时错误做指数退避重试：仅限 ConnectError（请求未到达服务端）。超时（ReadTimeout）
   明确【不】重试——实测：大批量 encode 耗时可超分钟级，客户端超时重试会把
   已到达服务端的同一大请求重复压栈，服务端多个 encode 并发叠加直接推高内存（OOM 诱因）。
+- Rerank 的 422 预算错误（query_token_budget_exceeded）归类为 EmbeddingInputError，
+  不重试；普通 5xx/网络错误仍抛 EmbeddingError，由 fusion 走普通 fallback。
 """
 
 import asyncio
@@ -32,6 +34,10 @@ RETRY_BASE_DELAY = 2.0
 # 默认请求超时（秒）：实测低配 CPU 上单请求 10 条（截断 2048）需 ~150-400s，取 600 留余量
 DEFAULT_TIMEOUT = 600.0
 
+# 与 deploy/rerank_tokens.py 的稳定错误码保持一致；客户端按 code 分类，
+# 不匹配中文错误消息，避免文案调整导致降级语义漂移。
+QUERY_TOKEN_BUDGET_EXCEEDED = "query_token_budget_exceeded"
+
 
 class EmbeddingError(Exception):
     """Embedding 服务不可用、响应非 200 或维度不符时抛出。
@@ -45,6 +51,17 @@ class EmbeddingError(Exception):
     def __init__(self, message: str, *, retryable: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+
+
+class EmbeddingInputError(EmbeddingError):
+    """服务端 422 输入契约错误（如 query token 预算不足）。
+
+    该错误不重试；error_code 为服务端稳定内部错误码，供 fusion 做明确降级。
+    """
+
+    def __init__(self, message: str, *, error_code: str) -> None:
+        super().__init__(message, retryable=False)
+        self.error_code = error_code
 
 
 class EmbeddingClient:
@@ -111,6 +128,19 @@ class EmbeddingClient:
                 retryable=False,
             )
         return cast(dict[str, Any], data)
+
+    @staticmethod
+    def _response_error_code(resp: httpx.Response) -> str | None:
+        """读取服务端结构化错误码；非 JSON/无 code 时返回 None。"""
+        try:
+            data = resp.json()
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        detail = data.get("detail")
+        code = detail.get("code") if isinstance(detail, dict) else data.get("code")
+        return code if isinstance(code, str) else None
 
     async def _embed_chunk(
         self,
@@ -238,6 +268,14 @@ class EmbeddingClient:
             resp = await self._client.post("/rerank", json=body)
         except httpx.HTTPError as exc:
             raise EmbeddingError(f"Rerank 服务请求失败: {exc}") from exc
+
+        if resp.status_code == 422:
+            error_code = self._response_error_code(resp)
+            if error_code == QUERY_TOKEN_BUDGET_EXCEEDED:
+                raise EmbeddingInputError(
+                    f"Rerank 查询超出 token 预算: status=422 code={error_code}",
+                    error_code=error_code,
+                )
 
         if resp.status_code != 200:
             raise EmbeddingError(

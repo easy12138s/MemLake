@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
+from mem_lake.embedding.client import QUERY_TOKEN_BUDGET_EXCEEDED
 from mem_lake.observability.metrics import SEARCH_PHASE_DURATION
 
 
@@ -146,7 +147,9 @@ def record_search_audit(
     }
     telemetry.candidates_total = candidates_total
     telemetry.returned = returned
-    telemetry.degraded = degraded
     rerank_status = result.get("rerank_status")
     telemetry.rerank_status = rerank_status if isinstance(rerank_status, str) else None
+    # Rerank 因 query token 预算明确降级时，后台审计必须标记 degraded；
+    # 不改变 MCP 出参，也不把普通 rerank fallback 混入 degraded 语义。
+    telemetry.degraded = degraded or rerank_status == QUERY_TOKEN_BUDGET_EXCEEDED
     telemetry.recorded = True

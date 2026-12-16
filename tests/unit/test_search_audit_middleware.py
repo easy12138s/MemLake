@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from mem_lake.embedding.client import QUERY_TOKEN_BUDGET_EXCEEDED
 from mem_lake.gateway.middleware import AuditLogMiddleware
 from mem_lake.observability.search_timing import (
     SearchAuditTelemetry,
@@ -141,6 +142,26 @@ async def test_non_search_tool_has_no_search_timing(audit_dependencies):
     await AuditLogMiddleware().on_call_tool(_context("publish_requirement"), call_next)
 
     assert "search_timing_ms" not in writes[0]["detail"]
+
+
+async def test_query_token_budget_audit_marks_degraded(audit_dependencies):
+    """Query token 预算降级进入既有审计：degraded=true 且原因明确。"""
+    writes, _ = audit_dependencies
+    result = _hybrid_result(10.0)
+    result["rerank_status"] = QUERY_TOKEN_BUDGET_EXCEEDED
+
+    async def call_next(_context):
+        record_search_audit(
+            result, candidates_total=3, returned=2, degraded=False
+        )
+        return "ok"
+
+    await AuditLogMiddleware().on_call_tool(_context(), call_next)
+
+    detail = writes[0]["detail"]
+    assert detail["degraded"] is True
+    assert detail["rerank_status"] == QUERY_TOKEN_BUDGET_EXCEEDED
+    assert detail["search_timing_ms"]["vector"] == 10.0
 
 
 async def test_failure_before_record_has_no_empty_timing(audit_dependencies):
