@@ -429,12 +429,23 @@ async def test_hybrid_search_returns_internal_timing_without_changing_rerank_sig
 
 @pytest.mark.parametrize(
     "expected_status",
-    ["disabled", "no_candidates", "not_ready", "executed", "fallback"],
+    [
+        "disabled",
+        "no_candidates",
+        "not_ready",
+        "executed",
+        "fallback",
+        "query_token_budget_exceeded",
+    ],
 )
 async def test_rerank_status_and_stage_cover_all_execution_states(
     monkeypatch, expected_status
 ):
     """精排状态完整；RPC 未执行与执行失败均不会伪造成数值零或成功。"""
+    from mem_lake.embedding.client import (
+        QUERY_TOKEN_BUDGET_EXCEEDED,
+        EmbeddingInputError,
+    )
     from mem_lake.observability.search_timing import SearchTiming, search_timing_scope
     from mem_lake.search.fusion import _apply_rerank
 
@@ -452,6 +463,10 @@ async def test_rerank_status_and_stage_cover_all_execution_states(
         async def rerank(self, _query, texts):
             if expected_status == "fallback":
                 raise RuntimeError("synthetic rerank failure")
+            if expected_status == QUERY_TOKEN_BUDGET_EXCEEDED:
+                raise EmbeddingInputError(
+                    "query 超出预算", error_code=QUERY_TOKEN_BUDGET_EXCEEDED
+                )
             return [0.9] * len(texts)
 
     results = [] if expected_status == "no_candidates" else [_make(uuid.uuid4(), 0.9)]
@@ -461,7 +476,7 @@ async def test_rerank_status_and_stage_cover_all_execution_states(
 
     assert timing.rerank_status == expected_status
     assert timing.phases_ms["rerank_stage"] >= 0
-    if expected_status in {"executed", "fallback"}:
+    if expected_status in {"executed", "fallback", QUERY_TOKEN_BUDGET_EXCEEDED}:
         assert timing.phases_ms["rerank"] >= 0
     else:
         assert timing.phases_ms["rerank"] is None

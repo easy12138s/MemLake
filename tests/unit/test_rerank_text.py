@@ -2,7 +2,14 @@
 
 import pytest
 
-from deploy.rerank_tokens import truncate_rerank_pair
+from deploy.rerank_tokens import (
+    QUERY_TOKEN_BUDGET_EXCEEDED,
+    RerankTokenBudgetError,
+    truncate_rerank_pair,
+)
+from mem_lake.embedding.client import (
+    QUERY_TOKEN_BUDGET_EXCEEDED as CLIENT_QUERY_TOKEN_BUDGET_EXCEEDED,
+)
 from mem_lake.search.rerank_text import build_rerank_text
 
 
@@ -61,6 +68,20 @@ class _CharacterTokenizer:
         return 2
 
 
+class _SemanticTokenizer(_CharacterTokenizer):
+    """按 token 而非字符计数的替身，证明预算使用 tokenizer 结果。"""
+
+    _TOKENS = {
+        "如何撤销结算": ["中"] * 6,
+        "how to cancel settlement": ["en"] * 4,
+        "MedicalSettlementService": ["id"] * 3,
+    }
+
+    def encode(self, text, *, add_special_tokens=False):
+        assert add_special_tokens is False
+        return self._TOKENS.get(text, list(text))
+
+
 def test_token_truncation_preserves_query_and_priority_fields():
     query = "如何撤销结算"
     document = "标题: 结算服务\nsignature: settle(...)\n标签: 结算\n正文: " + "长" * 100
@@ -78,3 +99,51 @@ def test_token_truncation_preserves_query_and_priority_fields():
 def test_token_truncation_rejects_query_that_leaves_no_document_budget():
     with pytest.raises(ValueError, match="query"):
         truncate_rerank_pair(_CharacterTokenizer(), "超长查询", "正文", max_length=6)
+
+
+def test_budget_one_keeps_one_document_token():
+    """max_length 恰好只给 document 留 1 个 token 时，保留该 token。"""
+    actual_query, actual_document = truncate_rerank_pair(
+        _CharacterTokenizer(), "ab", "文档", max_length=5
+    )
+
+    assert actual_query == "ab"
+    assert actual_document == "文"
+
+
+def test_budget_zero_raises_typed_error_with_stable_code():
+    """document 预算为 0 时明确拒绝，并携带稳定错误码。"""
+    with pytest.raises(RerankTokenBudgetError) as excinfo:
+        truncate_rerank_pair(_CharacterTokenizer(), "abc", "正文", max_length=5)
+
+    assert excinfo.value.code == QUERY_TOKEN_BUDGET_EXCEEDED
+    assert excinfo.value.code == CLIENT_QUERY_TOKEN_BUDGET_EXCEEDED
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_query_tokens"),
+    [
+        ("如何撤销结算", 6),
+        ("how to cancel settlement", 4),
+        ("MedicalSettlementService", 3),
+    ],
+)
+def test_token_budget_uses_tokenizer_counts(query: str, expected_query_tokens: int):
+    """中文、英文、标识符都按 tokenizer 的 token 数计算，而不是字符数。"""
+    max_length = 2 + expected_query_tokens + 4
+
+    actual_query, actual_document = truncate_rerank_pair(
+        _SemanticTokenizer(), query, "文档内容ABCD", max_length=max_length
+    )
+
+    assert actual_query == query
+    assert actual_document == "文档内容"
+
+
+def test_empty_document_does_not_regress():
+    """空 document 返回空串，不影响 query 保留。"""
+    actual_query, actual_document = truncate_rerank_pair(
+        _CharacterTokenizer(), "q", "", max_length=10
+    )
+    assert actual_query == "q"
+    assert actual_document == ""

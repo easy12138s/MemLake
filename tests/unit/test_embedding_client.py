@@ -4,7 +4,12 @@ import httpx
 import pytest
 
 from mem_lake.embedding import client as embedding_client_module
-from mem_lake.embedding.client import EmbeddingClient, EmbeddingError
+from mem_lake.embedding.client import (
+    QUERY_TOKEN_BUDGET_EXCEEDED,
+    EmbeddingClient,
+    EmbeddingError,
+    EmbeddingInputError,
+)
 
 
 class _FakeResponse:
@@ -157,6 +162,17 @@ class _StatusResponse:
         return {}
 
 
+class _JsonStatusResponse(_StatusResponse):
+    """带结构化 JSON body 的非 200 响应（如 422 内部错误码）。"""
+
+    def __init__(self, status: int, payload: dict) -> None:
+        super().__init__(status, body=str(payload))
+        self._payload = payload
+
+    def json(self) -> dict:
+        return self._payload
+
+
 class _ScriptedAsyncClient:
     """按脚本序列推进的假客户端：默认返回与 texts 同序同数的 4 维向量。
 
@@ -173,6 +189,8 @@ class _ScriptedAsyncClient:
         behavior = self._script.pop(0) if self._script else "ok"
         if isinstance(behavior, Exception):
             raise behavior
+        if isinstance(behavior, _StatusResponse):
+            return behavior
         if isinstance(behavior, tuple):
             status, body = behavior
             return _StatusResponse(status, body)
@@ -299,3 +317,48 @@ async def test_error_retryable_flags(monkeypatch):
     with pytest.raises(EmbeddingError) as ei2:
         await client2.embed(["a"])
     assert ei2.value.retryable is True
+
+
+async def test_rerank_budget_422_is_input_error_without_retry(monkeypatch):
+    """Rerank 预算 422 识别为输入错误，不重试。"""
+    monkeypatch.setattr(embedding_client_module, "RETRY_BASE_DELAY", 0.0)
+    response = _JsonStatusResponse(
+        422,
+        {
+            "detail": {
+                "code": QUERY_TOKEN_BUDGET_EXCEEDED,
+                "message": "query 超出预算",
+            }
+        },
+    )
+    client, fake = _make_scripted_client(monkeypatch, [response])
+
+    with pytest.raises(EmbeddingInputError) as excinfo:
+        await client.rerank("q" * 510, ["doc"])
+
+    assert excinfo.value.error_code == QUERY_TOKEN_BUDGET_EXCEEDED
+    assert excinfo.value.retryable is False
+    assert len(fake.requests) == 1
+
+
+async def test_rerank_other_422_remains_plain_embedding_error(monkeypatch):
+    """其他 422 仍是普通 EmbeddingError，不误判为预算错误。"""
+    response = _JsonStatusResponse(422, {"detail": {"code": "texts_too_many"}})
+    client, fake = _make_scripted_client(monkeypatch, [response])
+
+    with pytest.raises(EmbeddingError) as excinfo:
+        await client.rerank("q", ["doc"])
+
+    assert not isinstance(excinfo.value, EmbeddingInputError)
+    assert len(fake.requests) == 1
+
+
+async def test_rerank_5xx_remains_plain_embedding_error(monkeypatch):
+    """普通 5xx 仍是普通 EmbeddingError，不重试、不误判为输入错误。"""
+    client, fake = _make_scripted_client(monkeypatch, [_StatusResponse(500, "boom")])
+
+    with pytest.raises(EmbeddingError) as excinfo:
+        await client.rerank("q", ["doc"])
+
+    assert not isinstance(excinfo.value, EmbeddingInputError)
+    assert len(fake.requests) == 1

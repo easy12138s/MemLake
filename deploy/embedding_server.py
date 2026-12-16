@@ -19,7 +19,7 @@ from prometheus_client import (
     generate_latest,
 )
 from pydantic import BaseModel
-from rerank_tokens import truncate_rerank_pair
+from rerank_tokens import map_rerank_input_error, truncate_rerank_pair
 
 # provider 分流：local（本地 sentence-transformers 推理，默认）／ remote（OpenAI 兼容 API 转发）
 PROVIDER = os.environ.get("EMBEDDING_PROVIDER", "local")
@@ -339,8 +339,25 @@ def rerank(req: RerankRequest):
             (time.time() - t) * 1000,
         )
         return resp
+    except HTTPException as exc:
+        # 预期输入错误（422）等控制流不打印未处理异常堆栈。
+        detail = exc.detail
+        code = detail.get("code") if isinstance(detail, dict) else None
+        logger.warning(
+            "RERANK_CALL op=rerank texts=%d status=http_error status_code=%s code=%s error=%s",
+            len(req.texts),
+            exc.status_code,
+            code or "-",
+            detail,
+        )
+        raise
     except Exception as exc:
-        logger.warning("RERANK_CALL op=rerank texts=%d status=error error=%s", len(req.texts), exc)
+        # 真实系统异常保留诊断堆栈，便于定位模型/推理故障。
+        logger.exception(
+            "RERANK_CALL op=rerank texts=%d status=error error=%s",
+            len(req.texts),
+            exc,
+        )
         raise
     finally:
         EMBED_DURATION.labels(op="rerank").observe(time.time() - t)
@@ -364,7 +381,9 @@ def _rerank_impl(req: RerankRequest) -> RerankResponse:
             for text in req.texts
         ]
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        # 预算错误返回结构化 code；其他输入契约错误保持字符串 detail。
+        status_code, detail = map_rerank_input_error(exc) or (422, str(exc))
+        raise HTTPException(status_code=status_code, detail=detail) from exc
     # predict 返回数组：bge-reranker-base 为一维标量 (N,)，部分模型为 (N,1)。
     # ravel() 统一展平为标量后取 float，兼容两种形状。
     pred = np.asarray(_reranker.predict(pairs)).ravel()

@@ -21,7 +21,11 @@ from typing import Any
 
 from mem_lake.config import get_settings
 from mem_lake.db.session import AsyncSessionLocal
-from mem_lake.embedding.client import EmbeddingClient
+from mem_lake.embedding.client import (
+    QUERY_TOKEN_BUDGET_EXCEEDED,
+    EmbeddingClient,
+    EmbeddingInputError,
+)
 from mem_lake.knowledge.graph_store import GraphStore
 from mem_lake.observability.metrics import (
     RERANK_FALLBACK,
@@ -206,6 +210,8 @@ async def _apply_rerank(
       保持原 RRF 序，最终长度不超过 top_n。
     - 容错：任何 rerank 异常（服务不可用/未加载/响应异常）静默回退为原顺序（截断到
       top_n），不阻断检索。
+    - query 超出 reranker pair token 预算时，回退原序并记录
+      rerank_status=query_token_budget_exceeded；普通服务/网络异常仍是 fallback。
     - score 字段保持不变（保留向量余弦分），仅改变返回顺序。
     """
     timing = current_search_timing()
@@ -252,15 +258,29 @@ async def _apply_rerank(
             if timing is not None:
                 timing.rerank_status = "executed"
         except Exception as exc:  # noqa: BLE001 - 可选精排失败必须回退，不阻断检索
-            if timing is not None:
-                timing.rerank_status = "fallback"
-            RERANK_FALLBACK.inc()
-            logger.warning(
-                "rerank 精排不可用，回退 RRF 原序: %s: %s",
-                type(exc).__name__,
-                exc,
-                exc_info=True,
+            budget_exceeded = (
+                isinstance(exc, EmbeddingInputError)
+                and exc.error_code == QUERY_TOKEN_BUDGET_EXCEEDED
             )
+            if timing is not None:
+                timing.rerank_status = (
+                    QUERY_TOKEN_BUDGET_EXCEEDED if budget_exceeded else "fallback"
+                )
+            RERANK_FALLBACK.inc()
+            if budget_exceeded:
+                # 输入预算问题：明确降级，不打印误导性的未处理异常堆栈。
+                logger.warning(
+                    "rerank query 超出 token 预算，明确降级为 RRF 原序: code=%s",
+                    exc.error_code,
+                )
+            else:
+                # 真实服务/网络/响应异常：保留诊断堆栈。
+                logger.warning(
+                    "rerank 精排不可用，回退 RRF 原序: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
             return fused[:top_n]
 
         order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
