@@ -575,6 +575,8 @@ class TestRolesCollaboration:
             ctx = await _call(pm, "get_requirement_context", {"requirement_id": req_node_id, "depth": 3})
             assert ctx.get("requirement") is not None
             assert len(ctx.get("related_nodes") or []) > 0
+            assert ctx["requirement"].get("created_at")
+            assert ctx["requirement"].get("updated_at")
 
     async def test_error_handling_rbac_and_idempotency(self, monkeypatch):
         """场景8：无认证/坏认证/RBAC 越权/Schema 校验/幂等重放。"""
@@ -810,6 +812,8 @@ async def test_get_node_info_ownership_lookup(
             assert info["system_id"] == str(system_id)
             assert info["status"] == "approved"
             assert info["is_deleted"] is False
+            assert info.get("created_at")
+            assert info.get("updated_at")
 
             info2 = await _call(client, "get_node_info", {"node_id": str(asset.id)})
             assert info2["project_id"] == str(project_id)
@@ -1066,8 +1070,12 @@ async def test_bind_requirement_to_project_end_to_end(
             )
         ) as c:
             lst = await _call(c, "list_requirements", {"project_id": project_id})
-        titles = {x.get("title") for x in lst.get("items", lst.get("requirements", []))}
+        items = lst.get("items", lst.get("requirements", []))
+        titles = {x.get("title") for x in items}
         assert "绑定端到端验证需求" in titles, "绑定后 list_requirements(project_id) 须可见"
+        target = next(x for x in items if x.get("title") == "绑定端到端验证需求")
+        assert target.get("created_at")
+        assert target.get("updated_at")
 
         # 解绑回悬浮
         async with Client(

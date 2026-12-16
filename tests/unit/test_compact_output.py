@@ -27,9 +27,21 @@ def _dump(model):
 
 
 def test_requirement_list_item_serializes_only_explicit_fields():
-    item = RequirementListItem(node_id=uuid.uuid4(), title="仅保留标识")
+    ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    item = RequirementListItem(
+        node_id=uuid.uuid4(),
+        title="仅保留标识",
+        created_at=ts,
+        updated_at=ts,
+    )
 
-    assert set(_dump(item)) == {"node_id", "title"}
+    # node_id/title/created_at/updated_at 为恒回字段；未显式传入的可选字段不出现
+    assert set(_dump(item)) == {
+        "node_id",
+        "title",
+        "created_at",
+        "updated_at",
+    }
 
 
 def test_strict_write_omits_inapplicable_null_fields():
@@ -157,15 +169,22 @@ async def test_fastmcp_structured_and_text_results_are_both_compact():
 
     @mcp.tool
     def compact_item() -> RequirementListItem:
-        return RequirementListItem(node_id=uuid.UUID(int=1), title="仅保留标识")
+        ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        return RequirementListItem(
+            node_id=uuid.UUID(int=1),
+            title="仅保留标识",
+            created_at=ts,
+            updated_at=ts,
+        )
 
     async with Client(mcp) as client:
         result = await client.call_tool("compact_item", {})
 
     assert result.structured_content is not None
-    assert set(result.structured_content) == {"node_id", "title"}
+    expected = {"node_id", "title", "created_at", "updated_at"}
+    assert set(result.structured_content) == expected
     text = "".join(getattr(block, "text", "") for block in result.content)
-    assert set(json.loads(text)) == {"node_id", "title"}
+    assert set(json.loads(text)) == expected
 
 
 @pytest.mark.asyncio

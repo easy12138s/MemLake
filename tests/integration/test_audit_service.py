@@ -4,8 +4,15 @@
 """
 
 import uuid
+from datetime import datetime
 
-from mem_lake.audit.service import query_audit_logs, write_audit_log
+from sqlalchemy import text
+
+from mem_lake.audit.service import (
+    get_last_update_times,
+    query_audit_logs,
+    write_audit_log,
+)
 
 
 async def test_write_audit_log(db_session):
@@ -26,6 +33,12 @@ async def test_write_audit_log(db_session):
     assert log.target_type == "node"
     assert log.operation_id == "op_001"
     assert log.detail == {"key": "value"}
+
+
+async def test_db_session_timezone_is_utc(db_session):
+    """会话时区固定 UTC：naive timestamp 列才能被安全标注为 UTC ISO。"""
+    result = await db_session.execute(text("SHOW timezone"))
+    assert result.scalar_one() == "UTC"
 
 
 async def test_query_by_actor(db_session):
@@ -136,6 +149,60 @@ async def test_query_project_id_excludes_null(db_session):
     result = await query_audit_logs(db_session, project_id=project_a)
     assert len(result) == 1
     assert result[0].project_id == project_a
+
+
+async def test_get_last_update_times_returns_latest_update_only(db_session):
+    """只聚合 node/target 的 update 日志，取最新一条；write/archive 不计入。"""
+    node_updated = uuid.uuid4()
+    node_write_only = uuid.uuid4()
+    node_other_target = uuid.uuid4()
+
+    old_update = await write_audit_log(
+        db_session,
+        actor="ak_time_probe",
+        action="update",
+        target_type="node",
+        target_id=node_updated,
+    )
+    new_update = await write_audit_log(
+        db_session,
+        actor="ak_time_probe",
+        action="update",
+        target_type="node",
+        target_id=node_updated,
+    )
+    await write_audit_log(
+        db_session,
+        actor="ak_time_probe",
+        action="write",
+        target_type="node",
+        target_id=node_write_only,
+    )
+    await write_audit_log(
+        db_session,
+        actor="ak_time_probe",
+        action="update",
+        target_type="edge",
+        target_id=node_other_target,
+    )
+
+    # 同事务内 now() 相同，显式拉开两条 update 的时间以验证 max()
+    await db_session.execute(
+        text("UPDATE audit_log SET created_at = :ts WHERE id = :id"),
+        {"ts": datetime(2026, 1, 1, 0, 0, 0), "id": old_update.id},
+    )
+    await db_session.execute(
+        text("UPDATE audit_log SET created_at = :ts WHERE id = :id"),
+        {"ts": datetime(2026, 1, 2, 0, 0, 0), "id": new_update.id},
+    )
+
+    times = await get_last_update_times(
+        db_session, [node_updated, node_write_only, node_other_target]
+    )
+
+    assert times[node_updated] == datetime(2026, 1, 2, 0, 0, 0)
+    assert node_write_only not in times
+    assert node_other_target not in times
 
 
 async def test_search_telemetry_jsonb_round_trip(db_session):

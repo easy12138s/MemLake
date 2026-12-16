@@ -5,9 +5,12 @@ repository.list_requirements 过滤矩阵：module 精确 / source_doc 前缀 / 
 """
 
 import uuid
+from datetime import datetime
 
 import pytest
+from sqlalchemy import text
 
+from mem_lake.audit.service import write_audit_log
 from mem_lake.knowledge.models import KnowledgeNode, System
 from mem_lake.knowledge.repository import create_node, list_requirements
 
@@ -144,6 +147,80 @@ class TestListRequirementsEnhancements:
 
         allowed = set(RequirementListItem.model_fields)
         assert {"node_id", "title", "requirement_key", "module", "priority", "source_doc"} <= allowed
+
+
+class TestListRequirementsOrdering:
+    """list_requirements order_by/order：requirement_key / created_at / updated_at。"""
+
+    async def _set_created_at(self, db_session, nodes):
+        for idx, node in enumerate(nodes, start=1):
+            await db_session.execute(
+                text("UPDATE knowledge_node SET created_at = :ts WHERE id = :id"),
+                {"ts": datetime(2026, 1, 1, 0, 0, idx), "id": node.id},
+            )
+        await db_session.flush()
+
+    async def test_order_by_created_at_desc(self, db_session, seeded):
+        await self._set_created_at(db_session, seeded["nodes"])
+
+        rows, total = await list_requirements(
+            db_session,
+            project_id=seeded["pid"],
+            order_by="created_at",
+            order="desc",
+        )
+
+        assert total == 3
+        assert [r.id for r in rows] == [n.id for n in reversed(seeded["nodes"])]
+
+    async def test_order_by_requirement_key_desc(self, db_session, seeded):
+        expected = sorted(
+            (n.requirement_key for n in seeded["nodes"]), reverse=True
+        )
+
+        rows, total = await list_requirements(
+            db_session,
+            project_id=seeded["pid"],
+            order_by="requirement_key",
+            order="desc",
+        )
+
+        assert total == 3
+        assert [r.requirement_key for r in rows] == expected
+
+    async def test_order_by_updated_at_falls_back_to_created_at(
+        self, db_session, seeded
+    ):
+        await self._set_created_at(db_session, seeded["nodes"])
+        first = seeded["nodes"][0]
+
+        update_log = await write_audit_log(
+            db_session,
+            actor="ak_pm",
+            action="update",
+            target_type="node",
+            target_id=first.id,
+        )
+        await db_session.execute(
+            text("UPDATE audit_log SET created_at = :ts WHERE id = :id"),
+            {"ts": datetime(2026, 1, 2, 0, 0, 0), "id": update_log.id},
+        )
+
+        rows_desc, _ = await list_requirements(
+            db_session,
+            project_id=seeded["pid"],
+            order_by="updated_at",
+            order="desc",
+        )
+        rows_asc, _ = await list_requirements(
+            db_session,
+            project_id=seeded["pid"],
+            order_by="updated_at",
+            order="asc",
+        )
+
+        assert rows_desc[0].id == first.id
+        assert [r.id for r in rows_asc][-1] == first.id
 
 
 async def test_external_id_exact_filter(

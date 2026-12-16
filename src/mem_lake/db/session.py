@@ -17,6 +17,10 @@ engine = create_async_engine(
     pool_size=_settings.DATABASE_POOL_SIZE,
     max_overflow=_settings.DATABASE_MAX_OVERFLOW,
     pool_pre_ping=True,
+    # created_at/updated_at 等列均为 timestamp without time zone，代码统一按
+    # naive UTC 解释；固定会话时区，避免部署侧 PostgreSQL timezone 配置让
+    # now() 写入本地时间后被误标为 UTC。
+    connect_args={"options": "-c timezone=UTC"},
 )
 
 AsyncSessionLocal = async_sessionmaker(

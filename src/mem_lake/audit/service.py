@@ -6,11 +6,12 @@ append-only 语义：本模块仅提供 INSERT（write_audit_log）与 SELECT（
 """
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mem_lake.audit.models import AuditLog
@@ -85,6 +86,34 @@ async def query_audit_logs(
     stmt = stmt.order_by(AuditLog.created_at.desc()).limit(limit).offset(offset)
     result = await session.execute(stmt)
     return list(result.scalars().all())
+
+
+async def get_last_update_times(
+    session: AsyncSession, node_ids: Sequence[uuid.UUID]
+) -> dict[uuid.UUID, datetime]:
+    """批量返回节点最近一次 ``action='update'`` 审计时间。
+
+    仅统计 ``target_type='node'`` 的 update 日志（含 reindex 等所有 update；
+    write/archive/approve 不计入）。无 update 日志的节点不出现在结果中，调用方
+    回退到 ``knowledge_node.created_at``。不 commit。
+    """
+    ids = list(dict.fromkeys(node_ids))
+    if not ids:
+        return {}
+    result = await session.execute(
+        select(AuditLog.target_id, func.max(AuditLog.created_at))
+        .where(
+            AuditLog.target_type == "node",
+            AuditLog.action == "update",
+            AuditLog.target_id.in_(ids),
+        )
+        .group_by(AuditLog.target_id)
+    )
+    return {
+        target_id: last_update
+        for target_id, last_update in result.all()
+        if target_id is not None
+    }
 
 
 @dataclass

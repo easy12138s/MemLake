@@ -30,7 +30,7 @@ from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from mem_lake.audit.service import query_audit_logs
+from mem_lake.audit.service import get_last_update_times, query_audit_logs
 from mem_lake.auth.models import AccessKey
 from mem_lake.errors import UserInputError
 from mem_lake.gateway.dependencies import (
@@ -44,6 +44,7 @@ from mem_lake.gateway.dependencies import (
 from mem_lake.gateway.tools._shared import (
     READ_TOOL_ANNOTATIONS,
     CompactOutputModel,
+    ensure_utc,
     get_lifespan_context,
     resolve_and_validate_scope,
     to_tool_error,
@@ -128,6 +129,15 @@ class RequirementListItem(CompactOutputModel):
     )
     external_id: str | None = Field(
         default=None, description="外部需求号（properties.external_id，如 Jira/ADO）"
+    )
+    created_at: datetime = Field(
+        description="创建时间（UTC ISO 8601，首次入库事务时间）"
+    )
+    updated_at: datetime = Field(
+        description=(
+            "最后修改时间（最后一条 audit_log action='update'，含 reindex；"
+            "无 update 日志时等于 created_at）"
+        )
     )
 
 
@@ -268,6 +278,16 @@ class NodeInfoOutput(CompactOutputModel):  # type: ignore[misc]  # 与文件内�
         description="归属 system 域 ID（资产类节点为 null；核心归属字段恒回）"
     )
     requirement_key: str | None = Field(default=None, description="需求主键（非需求为 null）")
+    created_at: datetime | None = Field(
+        default=None, description="创建时间（UTC ISO 8601；found=false 时不返回）"
+    )
+    updated_at: datetime | None = Field(
+        default=None,
+        description=(
+            "最后修改时间（最后一条 audit_log action='update'，含 reindex；"
+            "无 update 日志时等于 created_at；found=false 时不返回）"
+        ),
+    )
     hint: str | None = Field(
         default=None,
         description="found=false 时的排查指引（不存在或已软删的区分口径）",
@@ -287,6 +307,14 @@ class RequirementContextOutput(CompactOutputModel):
     total: int = Field(description="截断前关联节点总数")
     returned: int = Field(default=0, description="本次实际返回关联节点数")
     has_more: bool = Field(default=False, description="是否还有未返回的关联节点")
+
+
+def _require_utc(value: datetime | None, field_name: str) -> datetime:
+    """必填时间字段转 UTC；缺失时抛 ValueError（由工具层统一转 ToolError）。"""
+    utc_value = ensure_utc(value)
+    if utc_value is None:
+        raise ValueError(f"节点缺少 {field_name}，无法输出时间戳")
+    return utc_value
 
 
 class AuditLogItemOutput(CompactOutputModel):
@@ -412,7 +440,18 @@ def register_query_tools(mcp: FastMCP) -> None:
         fields: list[str] | None = Field(
             default=None,
             description="出参字段白名单裁剪（可选：module/priority/requirement_key/"
-            "source_doc/external_id；node_id/title 恒回）——大结果集只回必要字段省 token",
+            "source_doc/external_id；node_id/title/created_at/updated_at 恒回）"
+            "——大结果集只回必要字段省 token",
+        ),
+        order_by: Literal["requirement_key", "created_at", "updated_at"] = Field(
+            default="requirement_key",
+            description=(
+                "排序字段：requirement_key（默认）/created_at/updated_at；"
+                "updated_at 为最后一条 audit_log action='update'，无更新回退 created_at"
+            ),
+        ),
+        order: Literal["asc", "desc"] = Field(
+            default="asc", description="排序方向：asc（默认）/desc"
         ),
         limit: int = Field(default=50, description="页大小，默认 50，上限 200"),
         offset: int = Field(default=0, description="分页偏移"),
@@ -423,6 +462,8 @@ def register_query_tools(mcp: FastMCP) -> None:
         「按 requirement_key 直查」用本工具，不要用检索工具反复试探再人工取
         并集。requirement_key/external_id/module/source_doc_prefix 精确查询优先
         用本工具，不要靠语义检索试探。条目不含正文；详情用 get_requirement_context。
+        每条恒回 created_at/updated_at（UTC ISO 8601），可按 created_at 或
+        updated_at 排序（order_by/order）。
         """
         try:
             project_id, system_id = resolve_and_validate_scope(project_id, system_id)
@@ -448,13 +489,31 @@ def register_query_tools(mcp: FastMCP) -> None:
                     external_id=external_id,
                     tags=tuple(tags) if tags else None,
                     tags_op=tags_op,
+                    order_by=order_by,
+                    order=order,
                     limit=limit,
                     offset=offset,
                 )
-                # node_id/title 为恒回字段（引用键+可读名），fields 只裁可选维度
-                keep = (set(fields) | {"node_id", "title"}) if fields is not None else None
+                last_updates = await get_last_update_times(
+                    session, [r.id for r in rows]
+                )
+                # 必填字段恒回（node_id/title/created_at/updated_at），fields 只裁可选维度
+                required_fields = {
+                    name
+                    for name, field in RequirementListItem.model_fields.items()
+                    if field.is_required()
+                }
+                keep = (
+                    set(fields) | required_fields
+                    if fields is not None
+                    else None
+                )
 
                 def _item(r: Any) -> RequirementListItem:
+                    created_at = _require_utc(r.created_at, "created_at")
+                    updated_at = _require_utc(
+                        last_updates.get(r.id, r.created_at), "updated_at"
+                    )
                     payload = {
                         "node_id": r.id,
                         "title": r.title,
@@ -463,6 +522,8 @@ def register_query_tools(mcp: FastMCP) -> None:
                         "requirement_key": r.requirement_key,
                         "source_doc": (r.properties or {}).get("source_doc"),
                         "external_id": (r.properties or {}).get("external_id"),
+                        "created_at": created_at,
+                        "updated_at": updated_at,
                     }
                     if keep is not None:
                         payload = {k: v for k, v in payload.items() if k in keep}
@@ -576,6 +637,8 @@ def register_query_tools(mcp: FastMCP) -> None:
         PM/Dev/Admin 共享工具。基于图遍历获取需求节点的关联节点列表（按关联距离大致排序）。
         每个关联节点返回真实的 edge_type（从需求到该节点的路径边类型列表）与 depth（跳数）；
         图遍历为无向，故不提供 direction。需求节点不存在时 requirement=None，related_nodes 为空。
+        requirement 字典恒含 created_at/updated_at（UTC ISO 8601；updated_at 无 update
+        审计时等于 created_at）。
         """
         try:
             if not 1 <= depth <= 5:
@@ -588,6 +651,15 @@ def register_query_tools(mcp: FastMCP) -> None:
                 requirement_dict = None
                 try:
                     req_node = await get_node(session, requirement_id)
+                    last_update = (
+                        await get_last_update_times(session, [req_node.id])
+                    ).get(req_node.id)
+                    created_at = ensure_utc(
+                        getattr(req_node, "created_at", None)
+                    )
+                    updated_at = (
+                        ensure_utc(last_update) if last_update else created_at
+                    )
                     requirement_dict = {
                         "node_id": str(req_node.id),
                         "title": req_node.title,
@@ -599,6 +671,8 @@ def register_query_tools(mcp: FastMCP) -> None:
                         "version": req_node.version,
                         "tags": req_node.tags or [],
                         "requirement_key": req_node.requirement_key,
+                        "created_at": created_at,
+                        "updated_at": updated_at,
                     }
                     # 需求存在则校验权限：有项目按项目；悬浮需求按 system
                     if req_node.project_id is not None:
@@ -650,6 +724,8 @@ def register_query_tools(mcp: FastMCP) -> None:
         status）；update_node 报「节点不属于本项目」后据此定位真实归属。
         权限：有项目按项目、悬浮按 system，双空归属（防御性）对非 admin 拒绝。
         节点不存在：found=false；已软删：found=false + is_deleted=true（均不返回内容）。
+        found=true 时附 created_at/updated_at（UTC ISO 8601；updated_at 无 update
+        审计时等于 created_at）。
         """
         try:
             async with readonly_session() as session:
@@ -680,6 +756,13 @@ def register_query_tools(mcp: FastMCP) -> None:
                     validate_system_access(node.system_id)
                 elif get_current_role() != "admin":
                     raise ToolError("权限拒绝：节点无项目/系统归属，非 admin 不可查看")
+                last_update = (
+                    await get_last_update_times(session, [node.id])
+                ).get(node.id)
+                created_at = ensure_utc(getattr(node, "created_at", None))
+                updated_at = (
+                    ensure_utc(last_update) if last_update else created_at
+                )
                 return NodeInfoOutput(
                     node_id=node.id,
                     found=True,
@@ -690,6 +773,8 @@ def register_query_tools(mcp: FastMCP) -> None:
                     project_id=node.project_id,
                     system_id=node.system_id,
                     requirement_key=node.requirement_key,
+                    created_at=created_at,
+                    updated_at=updated_at,
                 )
         except ValueError as e:
             raise to_tool_error(e) from e

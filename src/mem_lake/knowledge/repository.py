@@ -28,6 +28,7 @@ from sqlalchemy import update as sa_update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from mem_lake.audit.models import AuditLog
 from mem_lake.audit.service import write_audit_log
 from mem_lake.embedding.client import EmbeddingClient
 from mem_lake.errors import UserInputError
@@ -763,6 +764,8 @@ async def list_requirements(
     external_id: str | None = None,
     tags: tuple[str, ...] | None = None,
     tags_op: str = "all",
+    order_by: str = "requirement_key",
+    order: str = "asc",
     limit: int = 50,
     offset: int = 0,
     fields: tuple[str, ...] | None = None,
@@ -776,8 +779,17 @@ async def list_requirements(
       全部需求」用 source_doc_prefix 一次圈定
     - tags 复用 FilterSpec 的 AND/OR 过滤语义
     - total 为命中总数（count 查询，非本页条数）
-    排序：requirement_key 升序 NULLS LAST → created_at 升序（稳定分页序）。
+    - order_by：requirement_key（默认）/ created_at / updated_at；
+      updated_at 取最后一条 audit_log action='update'，无更新回退 created_at
+    排序默认 requirement_key 升序 NULLS LAST → created_at 升序；非主排序键
+    追加 requirement_key/created_at/id 稳定 tie-breaker，避免跨页漏重。
     """
+    if order_by not in {"requirement_key", "created_at", "updated_at"}:
+        raise UserInputError(
+            f"非法 order_by: {order_by!r}，可选: requirement_key/created_at/updated_at"
+        )
+    if order not in {"asc", "desc"}:
+        raise UserInputError(f"非法 order: {order!r}，可选: asc/desc")
     clauses: list[ColumnElement[bool]] = [
         KnowledgeNode.type == "Requirement",
         KnowledgeNode.status == "approved",
@@ -810,15 +822,47 @@ async def list_requirements(
         await session.execute(select(func.count()).select_from(KnowledgeNode).where(*clauses))
     ).scalar_one()
 
+    if order_by == "requirement_key":
+        primary_order = (
+            KnowledgeNode.requirement_key.desc().nullslast()
+            if order == "desc"
+            else KnowledgeNode.requirement_key.asc().nullslast()
+        )
+    elif order_by == "created_at":
+        primary_order = (
+            KnowledgeNode.created_at.desc()
+            if order == "desc"
+            else KnowledgeNode.created_at.asc()
+        )
+    else:
+        last_update_at = (
+            select(func.max(AuditLog.created_at))
+            .where(
+                AuditLog.target_type == "node",
+                AuditLog.action == "update",
+                AuditLog.target_id == KnowledgeNode.id,
+            )
+            .correlate(KnowledgeNode)
+            .scalar_subquery()
+        )
+        updated_at = func.coalesce(last_update_at, KnowledgeNode.created_at)
+        primary_order = (
+            updated_at.desc() if order == "desc" else updated_at.asc()
+        )
+
+    tie_breakers: list[Any] = []
+    if order_by != "requirement_key":
+        tie_breakers.append(KnowledgeNode.requirement_key.asc().nullslast())
+    if order_by != "created_at":
+        tie_breakers.append(KnowledgeNode.created_at.asc())
+    tie_breakers.append(KnowledgeNode.id.asc())
+
     # fields 仅作签名透传——SQL 层不做列投影
     #（scalars() 会把多列 Row 坍缩为首列），出参裁剪由工具层按 fields 过滤
     stmt = (
         select(KnowledgeNode)
         .where(*clauses)
-        .order_by(
-            KnowledgeNode.requirement_key.asc().nullslast(),
-            KnowledgeNode.created_at.asc(),
-        )
+        .order_by(primary_order, *tie_breakers)
         .limit(limit)
         .offset(offset)
     )

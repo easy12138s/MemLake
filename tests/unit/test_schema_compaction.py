@@ -190,6 +190,7 @@ async def test_requirement_context_limits_related_nodes(monkeypatch):
         version=1,
         tags=[],
         requirement_key="SYS-1",
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
 
     @asynccontextmanager
@@ -198,6 +199,9 @@ async def test_requirement_context_limits_related_nodes(monkeypatch):
 
     async def fake_get_node(_session, _node_id):
         return node
+
+    async def fake_last_updates(_session, _node_ids):
+        return {}
 
     class FakeGraphSearcher:
         def __init__(self, _store):
@@ -208,6 +212,7 @@ async def test_requirement_context_limits_related_nodes(monkeypatch):
 
     monkeypatch.setattr(query_tools, "readonly_session", fake_session)
     monkeypatch.setattr(query_tools, "get_node", fake_get_node)
+    monkeypatch.setattr(query_tools, "get_last_update_times", fake_last_updates)
     monkeypatch.setattr(query_tools, "GraphSearcher", FakeGraphSearcher)
     monkeypatch.setattr(
         query_tools, "get_lifespan_context", lambda: SimpleNamespace(graph_store=object())
