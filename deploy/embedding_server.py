@@ -6,6 +6,7 @@
 
 import logging
 import os
+import threading
 import time
 
 import numpy as np
@@ -201,11 +202,46 @@ def health():
     }
 
 
-# 并发安全性实证结论（2026-08-22，AUDIT §2.13）：
-# 对 /embed 以 16 线程 × 400 批次压测，0 错误、同文本向量最大距离 0.000000
-#（与串行基准一致，无状态污染）。当前模型/引擎在本部署下并发 encode 安全，
-# 因此不加全局锁（按实证而非臆测决策）；若未来换模型/引擎出现并发不稳定，
-# 再考虑在 encode/rerank 外包 threading.Lock。
+# 并发安全（2026-12-16 更正，原 2026-08-22 AUDIT §2.13 结论已失效）：
+# transformers 5.15 的 tokenizer 在 _encode_plus 内会调用
+# set_truncation_and_padding → enable_truncation/no_truncation，这是对共享
+# Rust tokenizer 的可变借用；FastAPI 同步端点在 threadpool 并发执行时，
+# 两个请求的截断/encode/predict 分词会撞上同一个借用并抛
+# RuntimeError: Already borrowed。
+# 只串行化真正共享的可变状态：每个 tokenizer 的 _encode_plus（截断/填充 +
+# 分词）用 RLock 保护；模型 forward 仍可并发（原 AUDIT 的 16 线程向量一致性
+# 结论仍成立，失败点仅在 tokenizer）。_embed_impl 的截断准备与 encode、
+# _rerank_impl 的截断准备与 predict 都会经过各自的 tokenizer._encode_plus。
+# 端点是同步函数，必须用 threading.RLock（不能用 asyncio.Lock）。
+_embed_tokenizer_lock = threading.RLock()
+_rerank_tokenizer_lock = threading.RLock()
+
+
+def _serialize_tokenizer_calls(tokenizer, lock: threading.RLock, label: str) -> None:
+    """把 tokenizer 的分词核心包进 RLock，避免共享 Rust 状态并发借用。
+
+    只包 _encode_plus：它同时负责 truncation/padding 状态设置和实际分词，
+    是 RuntimeError: Already borrowed 的精确临界区；forward 不在此锁内。
+    """
+    original = getattr(tokenizer, "_encode_plus", None)
+    if original is None:
+        raise RuntimeError(f"{label} tokenizer 缺少 _encode_plus，无法安装并发保护")
+    if getattr(tokenizer, "_memlake_encode_plus_locked", False):
+        return
+
+    def locked(*args, **kwargs):
+        with lock:
+            return original(*args, **kwargs)
+
+    tokenizer._encode_plus = locked
+    tokenizer._memlake_encode_plus_locked = True
+
+
+if PROVIDER != "remote":
+    _serialize_tokenizer_calls(model.tokenizer, _embed_tokenizer_lock, "embed")
+if _reranker is not None:
+    _serialize_tokenizer_calls(_reranker.tokenizer, _rerank_tokenizer_lock, "rerank")
+
 MAX_EMBED_TEXTS = 128   # 单次 embed 文本数上限（防超大请求 OOM）
 MAX_TEXT_CHARS = 32000  # 单条文本字符硬上限（兜底，防极端超长输入拖垮推理）
 
@@ -315,6 +351,8 @@ def _embed_impl(req: EmbedRequest) -> EmbedResponse:
     if PROVIDER == "remote":
         return _remote_embed(req.texts)
 
+    # 截断准备与 encode 的分词核心都由 tokenizer._encode_plus 内的锁保护；
+    # forward 保持并发，避免把整个推理串行化导致 P95 恶化。
     texts = [_truncate_to_tokens(t) for t in req.texts]
     embs = model.encode(
         texts,
@@ -356,6 +394,8 @@ def _rerank_impl(req: RerankRequest) -> RerankResponse:
             status_code=422, detail=f"texts 数量超过上限 {MAX_EMBED_TEXTS}"
         )
     max_length = int(getattr(_reranker, "max_length", 512) or 512)
+    # 截断准备与 predict 的分词核心都由 tokenizer._encode_plus 内的锁保护；
+    # 模型 forward 保持并发。
     try:
         pairs = [
             truncate_rerank_pair(
