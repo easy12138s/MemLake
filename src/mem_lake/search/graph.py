@@ -195,7 +195,8 @@ class GraphSearcher:
         neighbor_ids: list[uuid.UUID] = []
         for nc in neighbor_ctxs:
             nid = _extract_node_id(nc.get("node"))
-            if nid is None:
+            # 无向变长遍历可经回环回到根；根由顶层 requirement 返回，不属于关联节点。
+            if nid is None or nid == node_id:
                 continue
             if nid not in id_to_ctx:
                 id_to_ctx[nid] = {
