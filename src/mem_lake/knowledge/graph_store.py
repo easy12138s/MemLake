@@ -93,6 +93,8 @@ class GraphStore(ABC):
         session: AsyncSession,
         node_id: uuid.UUID,
         depth: int = 2,
+        *,
+        barrier_node_types: frozenset[str] | None = None,
     ) -> list[dict[str, Any]]:
         """邻居遍历并透出路径边类型与跳数（收口检索层鸭子类型调用）。
 
@@ -100,6 +102,10 @@ class GraphStore(ABC):
         "depth": <跳数>}。depth 为路径跳数（= len(edge_types)）。同一目标节点若经
         多条路径到达，保留跳数最小者。遍历为无向，direction 无第一语义，不返回方向。
         供 get_requirement_context 替换 unknown 占位（search.graph.context_traverse）。
+
+        barrier_node_types：可选「不可穿越节点类型」集合。这些类型的节点仍可作为
+        路径终点出现在结果中，但不得作为中间节点继续扩展（需求上下文用其把
+        ProjectProfile 挡在扩展阶段）。None（默认）表示无屏障，行为与旧版一致。
         """
 
     @abstractmethod
