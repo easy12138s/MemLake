@@ -27,6 +27,10 @@ from mem_lake.knowledge.schema import MAX_TRAVERSAL_DEPTH
 from mem_lake.search.filters import FilterSpec, compile_sqlalchemy, node_active_approved
 from mem_lake.search.fusion import SearchResult, _truncate
 
+# 需求上下文遍历屏障：ProjectProfile 可作为邻居返回，但不得作为中间节点扩散。
+# 仅由 GraphSearcher.context_traverse 传给 GraphStore，不改变其他图遍历默认行为。
+_PROJECT_PROFILE_NODE_TYPE = "ProjectProfile"
+
 
 def _clamp_depth(depth: int) -> int:
     """遍历深度 clamp：上界 MAX_TRAVERSAL_DEPTH，下界 1。
@@ -179,7 +183,10 @@ class GraphSearcher:
         无意义，故不返回。
         """
         neighbor_ctxs = await self._graph_store.neighbors_with_context(
-            session, node_id, depth=_clamp_depth(depth)
+            session,
+            node_id,
+            depth=_clamp_depth(depth),
+            barrier_node_types=frozenset({_PROJECT_PROFILE_NODE_TYPE}),
         )
         if not neighbor_ctxs:
             return []

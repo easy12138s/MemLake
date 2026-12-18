@@ -396,6 +396,8 @@ class AGEGraphStore(GraphStore):
         session: AsyncSession,
         node_id: uuid.UUID,
         depth: int = 2,
+        *,
+        barrier_node_types: frozenset[str] | None = None,
     ) -> list[dict[str, Any]]:
         """邻居遍历并透出路径边类型与跳数（供 get_requirement_context 替换 unknown 占位）。
 
@@ -405,11 +407,30 @@ class AGEGraphStore(GraphStore):
 
         去重：同一目标节点若经多条路径到达，保留跳数最小者（并列取首次遇见）。
         图遍历为无向（-[r]-），direction 无第一语义，故本方法不返回方向。
+
+        barrier_node_types：不可作为「中间节点」的类型集合；这些类型的节点仍可作为
+        终点返回，但路径不得穿过它们继续扩展。在 AGE 查询内用路径节点标签约束实现
+        （AGE 1.7 不支持 ALL() 谓词，改用 list comprehension + size）。None=无屏障。
         """
         # depth clamp 下界 1 / 上界 MAX_TRAVERSAL_DEPTH
         depth = min(max(depth, 1), MAX_TRAVERSAL_DEPTH)
+        barrier_clause = ""
+        match_prefix = f"MATCH (n {{id: $node_id}})-[r*1..{depth}]-(m) "
+        if barrier_node_types:
+            # 类型经 schema 白名单校验后拼入 Cypher 标签字面量（非用户自由文本）
+            for label in barrier_node_types:
+                validate_node_type(label)
+            labels = sorted(barrier_node_types)
+            labels_literal = ", ".join(f"'{label}'" for label in labels)
+            # 路径 p 的首个节点是遍历根、末节点是终点 m；只约束 [1..-1] 中间段，
+            # 因此屏障类型作为终点仍可返回，但不会经由它继续向外扩展。
+            match_prefix = f"MATCH p=(n {{id: $node_id}})-[r*1..{depth}]-(m) "
+            barrier_clause = (
+                "WHERE size([x IN nodes(p)[1..-1] "
+                f"WHERE label(x) IN [{labels_literal}]]) = 0 "
+            )
         cypher = (
-            f"MATCH (n {{id: $node_id}})-[r*1..{depth}]-(m) "
+            f"{match_prefix}{barrier_clause}"
             f"RETURN {{node: m, edges: r}} AS result LIMIT {MAX_NEIGHBOR_ROWS}"
         )
         rows = await self._exec_node_cypher(session, node_id, cypher)
